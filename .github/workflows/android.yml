@@ -1,0 +1,209 @@
+# Otto Isle — Android CI.
+#
+# Pipeline: debug APK (Gradle + cargo-ndk + UniFFI) -> unit tests (with the
+# Robolectric startup gate) -> APK gates -> tag-gated signed release APK ->
+# GitHub release.
+#
+# Every shell step fails fast (set -euo pipefail). A red build stops
+# the line: fix it and verify green before pushing anything new.
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUST_VERSION: "1.100.1"
+      CARGO_NDK_VERSION: "4.1.2"
+      NDK_VERSION: "28.2.13676358"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android 36 platform and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;${NDK_VERSION}"
+
+      # NOTE: the action itself is referenced by its moving `stable` tag
+      # (dtolnay does not publish a tag per Rust release — @1.100.1 does not
+      # resolve). The toolchain is pinned by the `toolchain:` input instead.
+      - name: Set up Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk ${{ env.CARGO_NDK_VERSION }}
+        run: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+
+      - name: Record toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          cargo ndk --version
+          "$ANDROID_HOME/ndk/${NDK_VERSION}/ndk-build" --version 2>/dev/null | head -1 || true
+          ./gradlew --version --no-daemon | head -8
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew scripts/*.sh
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit tests (Robolectric startup gate)
+        run: ./gradlew :app:testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: otto-isle-test-reports
+          path: app/build/reports/tests/
+
+      - name: Build debug APK (Gradle + cargo-ndk + UniFFI)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: ./gradlew :app:assembleDebug --stacktrace --no-daemon
+
+      - name: APK gates (permissions, .so per ABI, JNA dispatch, 16 KB alignment, UniFFI evidence, manifest components)
+        run: bash scripts/check-apk.sh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: otto-isle-apk-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Restore release keystore
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/otto-isle-release.keystore"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/otto-isle-release.keystore" >> "$GITHUB_ENV"
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+
+      - name: Build signed release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: ./gradlew :app:assembleRelease --stacktrace --no-daemon
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Verify release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/app-release.apk)
+          APKSIGNER="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner"
+          AAPT2="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/aapt2"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          BADGING=$("$AAPT2" dump badging "$APK")
+          echo "$BADGING" | grep -q "package: name='app.otto.isle'"
+          TAG="${GITHUB_REF#refs/tags/}"
+          EXPECTED_VERSION="${TAG#v}"
+          DECLARED_VERSION=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | cut -d'"' -f2)
+          DECLARED_CODE=$(grep -o 'versionCode = [0-9]*' app/build.gradle.kts | grep -o '[0-9]*')
+          test "$DECLARED_VERSION" = "$EXPECTED_VERSION"
+          echo "$BADGING" | grep -q "versionName='$EXPECTED_VERSION'"
+          echo "$BADGING" | grep -q "versionCode='$DECLARED_CODE'"
+          test "$DECLARED_CODE" -ge 1
+
+      - name: Upload release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: otto-isle-apk-release
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: otto-isle-apk-release
+          path: release-apk
+
+      - name: Create GitHub release
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          APK="release-apk/app-release.apk"
+          mv "$APK" "otto-isle-$TAG.apk"
+          BYTES=$(stat -c%s "otto-isle-$TAG.apk")
+          SHA256=$(sha256sum "otto-isle-$TAG.apk" | cut -d' ' -f1)
+          {
+            cat RELEASE_NOTES.md
+            echo ""
+            echo "## Build"
+            echo ""
+            echo "- Tag: $TAG"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Run: $GITHUB_RUN_ID"
+            echo "- APK: otto-isle-$TAG.apk ($BYTES bytes)"
+            echo "- SHA-256: $SHA256"
+            echo "- Signed with the Otto Isle release key; signature and version verified by the build job (apksigner v2)."
+          } > release-notes.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release-notes.txt
+          else
+            gh release create "$TAG" --notes-file release-notes.txt --title "Otto Isle $TAG"
+          fi
+          gh release upload "$TAG" "otto-isle-$TAG.apk" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

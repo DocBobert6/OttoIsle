@@ -1,0 +1,13 @@
+# Otto Isle — never commit build output, local config, fonts, or keys.
+rust/target/
+app/build/
+build/
+.gradle/
+local.properties
+*.iml
+.idea/
+*.otf
+*.keystore
+*.jks
+*.apk
+*.aab

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Otto Isle</string>
+    <!-- Honest accessibility-service description (PLAN §6): the service
+         draws the island and detects its gestures. It never reads what is
+         on the screen. -->
+    <string name="accessibility_service_description">Otto Isle draws the island over the camera cutout and detects taps and swipes on it. It does not read what is on your screen.</string>
+</resources>

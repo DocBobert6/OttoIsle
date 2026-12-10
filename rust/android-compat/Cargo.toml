@@ -1,0 +1,18 @@
+[package]
+name = "android-compat"
+version = "0.1.0"
+edition = "2021"
+description = "Otto Isle android-compat — thin UniFFI facade over app-core for the Kotlin shell"
+license = "Apache-2.0"
+
+[lib]
+name = "android_compat"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+app-core = { path = "../app-core" }
+uniffi = { version = "0.29", features = ["build", "cli"] }

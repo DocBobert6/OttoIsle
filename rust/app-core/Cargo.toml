@@ -1,0 +1,10 @@
+[package]
+name = "app-core"
+version = "0.1.0"
+edition = "2021"
+description = "Otto Isle core — island state machine, activity priority, geometry, spring and transient timing (pure Rust, zero Android / JNI deps)"
+license = "Apache-2.0"
+
+[lib]
+name = "app_core"
+crate-type = ["lib"]
