@@ -5,15 +5,9 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.util.Log
 import android.view.Gravity
-import android.view.WindowManager
+import android.view.View
 import android.view.WindowInsets
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.ComposeView
+import android.view.WindowManager
 import app.otto.isle.core.IsleSnapshot
 import app.otto.isle.core.isleSnapshotForCutout
 
@@ -29,6 +23,24 @@ object IsleStateHolder {
 
     @Volatile
     var overlayVisible = false
+
+    /**
+     * One-line plain-language description of the most recent island
+     * failure, or null when the island last started successfully.
+     * Read by the release-visible onboarding screen in [MainActivity]. Set when
+     * the native call fails or the overlay window cannot be added;
+     * cleared on a successful [IsleOverlayController.show].
+     */
+    @Volatile
+    var lastFailure: String? = null
+
+    /** Record a failure as a single line: the prefix plus the exception's message. */
+    fun recordFailure(prefix: String, e: Throwable) {
+        val detail = (e.message ?: e.javaClass.simpleName)
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+        lastFailure = "$prefix ($detail)"
+    }
 }
 
 /**
@@ -36,12 +48,21 @@ object IsleStateHolder {
  *
  * Reads the DisplayCutout rect, sanity-checks it against the status-bar
  * height, asks the Rust core for the snapshot ([isleSnapshotForCutout]),
- * and renders the idle pill as a [ComposeView]: pure black `#000000`,
- * rounded pill, exactly the snapshot rect — no text, no border, no glow.
+ * and renders the idle pill as a plain [View] with the rounded-rectangle
+ * [R.drawable.isle_pill] background: pure black `#000000`, rounded pill,
+ * exactly the snapshot rect — no text, no border, no glow. A plain View
+ * on purpose: the pill needs no composition, and a ComposeView on a
+ * service context is a crash suspect (v0.1.0 device gate).
  *
  * The window itself is exactly pill-sized, so touch is pill-only by
  * construction: everything else passes through, and a swipe down from the
  * top for the notification shade is never blocked.
+ *
+ * Failure policy (v0.1.1): the island degrades, it never kills the
+ * service. A native load/call failure or an overlay-add failure is
+ * logged, recorded in [IsleStateHolder.lastFailure], and [show] returns
+ * without adding the window — the foreground service is only started
+ * after a successful addView, so a failed show starts nothing.
  *
  * Kotlin owns no decision logic here: no priority, no classification, no
  * timer math, no animation physics — only the snapshot call and drawing.
@@ -56,7 +77,7 @@ class IsleOverlayController(private val context: Context) {
 
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private var pillView: ComposeView? = null
+    private var pillView: View? = null
 
     /** Show the overlay window, then start the foreground service (Android 15 rule). */
     fun show() {
@@ -88,24 +109,22 @@ class IsleOverlayController(private val context: Context) {
             x = snapshot.pillLeftPx
             y = snapshot.pillTopPx
         }
-        val view = ComposeView(context).apply {
-            setContent {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(Color.Black),
-                )
-            }
+        val view = View(context).apply {
+            setBackgroundResource(R.drawable.isle_pill)
         }
         try {
             windowManager.addView(view, params)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "Could not add overlay window", e)
+            IsleStateHolder.recordFailure(
+                "Island could not start: overlay window could not be added", e,
+            )
             return
         }
         pillView = view
         IsleStateHolder.lastSnapshot = snapshot
         IsleStateHolder.overlayVisible = true
+        IsleStateHolder.lastFailure = null
         Log.i(TAG, "Overlay visible at [${snapshot.pillLeftPx},${snapshot.pillTopPx} - " +
             "${snapshot.pillRightPx},${snapshot.pillBottomPx}]")
         // Android 15 rule: the overlay window is visible NOW, so the
@@ -130,6 +149,11 @@ class IsleOverlayController(private val context: Context) {
      * Reads the live cutout and status-bar geometry and asks the core for
      * the idle snapshot. Returns null only when no geometry at all could be
      * read (the caller then shows nothing rather than guessing).
+     *
+     * The native call is guarded: a library-load or call failure
+     * (UnsatisfiedLinkError, Error, anything else) is logged and recorded
+     * in [IsleStateHolder.lastFailure] instead of escaping — the service
+     * must survive a native core that will not load on-device.
      */
     private fun snapshotForCutout(): IsleSnapshot? {
         val metrics = try {
@@ -165,15 +189,23 @@ class IsleOverlayController(private val context: Context) {
                 "${screenWidth}x$screenHeight screen; ignoring it")
             return null
         }
-        return isleSnapshotForCutout(
-            cutoutLeft = cutoutRect.left,
-            cutoutTop = cutoutRect.top,
-            cutoutRight = cutoutRect.right,
-            cutoutBottom = cutoutRect.bottom,
-            statusBarHeightPx = statusBarHeight,
-            screenWidthPx = screenWidth,
-            screenHeightPx = screenHeight,
-            density = density,
-        )
+        return try {
+            isleSnapshotForCutout(
+                cutoutLeft = cutoutRect.left,
+                cutoutTop = cutoutRect.top,
+                cutoutRight = cutoutRect.right,
+                cutoutBottom = cutoutRect.bottom,
+                statusBarHeightPx = statusBarHeight,
+                screenWidthPx = screenWidth,
+                screenHeightPx = screenHeight,
+                density = density,
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "Native core call failed; overlay not shown", e)
+            IsleStateHolder.recordFailure(
+                "Island could not start: native core unavailable", e,
+            )
+            null
+        }
     }
 }

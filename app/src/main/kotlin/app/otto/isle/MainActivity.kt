@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Divider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -74,6 +75,12 @@ class MainActivity : ComponentActivity() {
                     onBackground = Color.White,
                     onSurface = Color.White,
                     primary = Color.White,
+                    // Buttons use primary as their container and onPrimary
+                    // as their label colour: white container, black label.
+                    // (v0.1.0 left onPrimary at the light scheme's white,
+                    // so the step buttons were white pills with white,
+                    // invisible labels.)
+                    onPrimary = Color.Black,
                 ),
                 typography = IsleTypography.materialTypography(),
             ) {
@@ -254,47 +261,76 @@ private fun OnboardingScreen(activity: MainActivity, refreshTick: Int) {
             onOpenSettings = activity::openBatterySettings,
         ),
     )
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Top,
+    // Surface supplies LocalContentColor = White: without it the default
+    // content colour is black, so every unstyled Text on this screen
+    // rendered black on the black background in v0.1.0. Pure black
+    // background keeps the OLED design; only the content colour changes.
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = Color.Black,
+        contentColor = Color.White,
     ) {
-        Text(
-            text = "Otto Isle",
-            style = MaterialTheme.typography.headlineLarge,
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = "The island lives over your camera cutout. A few permissions " +
-                "first — each one is explained below before you grant it.",
-            style = MaterialTheme.typography.bodyLarge,
-        )
-        Spacer(modifier = Modifier.height(24.dp))
-        for (step in steps) {
-            Text(text = step.title, style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(text = step.reason, style = MaterialTheme.typography.bodyMedium)
-            Spacer(modifier = Modifier.height(4.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Top,
+        ) {
             Text(
-                text = "Status: ${step.state.label}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.Gray,
+                text = "Otto Isle",
+                style = MaterialTheme.typography.headlineLarge,
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Button(
-                onClick = step.onOpenSettings,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(text = step.buttonText)
+            Text(
+                text = "The island lives over your camera cutout. A few permissions " +
+                    "first — each one is explained below before you grant it.",
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            // Release-visible failure line (fix d): IsleOverlayController
+            // records a one-line plain-language message in
+            // IsleStateHolder.lastFailure when the native core call or the
+            // overlay add fails, and clears it (null) on a successful
+            // show(). Shown here, under the intro and above the steps —
+            // NOT in the debug-only DiagnosticsSection — so a failure is
+            // visible in release builds too. The @Volatile field is
+            // re-read on every recomposition; the refreshTick bump in
+            // onResume guarantees a fresh read whenever the user returns
+            // from a Settings screen.
+            val lastFailure = IsleStateHolder.lastFailure
+            if (lastFailure != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = lastFailure,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFFFFB74D),
+                )
             }
             Spacer(modifier = Modifier.height(24.dp))
-        }
-        if (BuildConfig.DEBUG) {
-            Divider()
-            Spacer(modifier = Modifier.height(16.dp))
-            DiagnosticsSection(activity.readDiagnostics())
+            for (step in steps) {
+                Text(text = step.title, style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(text = step.reason, style = MaterialTheme.typography.bodyMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Status: ${step.state.label}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.Gray,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = step.onOpenSettings,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = step.buttonText)
+                }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+            if (BuildConfig.DEBUG) {
+                Divider()
+                Spacer(modifier = Modifier.height(16.dp))
+                DiagnosticsSection(activity.readDiagnostics())
+            }
         }
     }
 }

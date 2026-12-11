@@ -25,8 +25,20 @@ class IsleAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.i(TAG, "Accessibility service connected; showing the island")
-        overlay = IsleOverlayController(this)
-        overlay?.show()
+        // Guarded end to end: the controller construction and the show
+        // call must never kill the service. Anything that escapes here
+        // (an Error from the window system, a native load failure the
+        // controller did not already record) is logged and recorded, and
+        // the service stays alive with no island rather than dying.
+        try {
+            overlay = IsleOverlayController(this)
+            overlay?.show()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Island could not start; service stays alive without it", e)
+            if (IsleStateHolder.lastFailure == null) {
+                IsleStateHolder.recordFailure("Island could not start", e)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
