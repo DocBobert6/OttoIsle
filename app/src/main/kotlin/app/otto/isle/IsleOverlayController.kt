@@ -203,8 +203,8 @@ class IsleOverlayController(private val context: Context) {
     private var stateMachine: IsleStateMachine? = null
     private var islandSet: IsleIslandSet? = null
     private var currentMusic: MusicSnapshot? = null
-    private var compactView: CompactMusicView? = null
-    private var expandedView: ExpandedMusicView? = null
+    private var compactView: IsleMusicViews.CompactMusicView? = null
+    private var expandedView: IsleMusicViews.ExpandedMusicView? = null
     private var windowAnimator: ValueAnimator? = null
     /** True while the user is dragging the seek bar: the ticker must not fight them. */
     private var seeking = false
@@ -339,7 +339,7 @@ class IsleOverlayController(private val context: Context) {
         try {
             stateMachine = IsleStateMachine()
             islandSet = IsleIslandSet()
-            stateMachine?.transition(IsleStateEvent.Show)
+            stateMachine?.transition(IsleStateEvent.SHOW)
         } catch (e: Throwable) {
             Log.w(TAG, "Rust state machine unavailable; island stays idle-only", e)
             stateMachine = null
@@ -402,19 +402,19 @@ class IsleOverlayController(private val context: Context) {
         if (snapshot == null) {
             // Music stopped: clear the set entry and drive the machine home.
             try {
-                set.remove(IsleKind.Music)
+                set.remove(IsleKind.MUSIC)
             } catch (e: Throwable) {
                 Log.w(TAG, "Island set remove failed", e)
             }
             stopPositionTicker()
             when (machine.state()) {
-                IsleState.Expanded -> {
-                    transition(IsleStateEvent.Collapse)
-                    transition(IsleStateEvent.ActivityEnded)
+                IsleState.EXPANDED -> {
+                    transition(IsleStateEvent.COLLAPSE)
+                    transition(IsleStateEvent.ACTIVITY_ENDED)
                     showIdle(animated = true)
                 }
-                IsleState.Compact -> {
-                    transition(IsleStateEvent.ActivityEnded)
+                IsleState.COMPACT -> {
+                    transition(IsleStateEvent.ACTIVITY_ENDED)
                     showIdle(animated = true)
                 }
                 else -> {
@@ -427,18 +427,18 @@ class IsleOverlayController(private val context: Context) {
         // track, it never duplicates the slot — and drive to Compact
         // when idle.
         try {
-            set.add(IsleKind.Music, snapshot.track, snapshot.owningPackage)
+            set.add(IsleKind.MUSIC, snapshot.track, snapshot.owningPackage)
         } catch (e: Throwable) {
             Log.w(TAG, "Island set add failed", e)
         }
         when (machine.state()) {
-            IsleState.Idle -> {
-                if (transition(IsleStateEvent.ActivityStarted)) {
+            IsleState.IDLE -> {
+                if (transition(IsleStateEvent.ACTIVITY_STARTED)) {
                     showCompact(snapshot, animated = true)
                 }
             }
-            IsleState.Compact -> updateCompactContent(snapshot)
-            IsleState.Expanded -> updateExpandedContent(snapshot)
+            IsleState.COMPACT -> updateCompactContent(snapshot)
+            IsleState.EXPANDED -> updateExpandedContent(snapshot)
             else -> {
                 // Hidden: ignore until shown; show() re-syncs on start.
             }
@@ -465,7 +465,7 @@ class IsleOverlayController(private val context: Context) {
     private fun onRootTouch(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
             // Tap outside the expanded card collapses it.
-            if (stateMachine?.state() == IsleState.Expanded) {
+            if (stateMachine?.state() == IsleState.EXPANDED) {
                 collapse()
             }
             return true
@@ -483,8 +483,8 @@ class IsleOverlayController(private val context: Context) {
     /** Long-press expands or collapses. Idle has nothing to expand. */
     private fun onPillLongPress() {
         when (stateMachine?.state()) {
-            IsleState.Compact -> expand()
-            IsleState.Expanded -> collapse()
+            IsleState.COMPACT -> expand()
+            IsleState.EXPANDED -> collapse()
             else -> {
                 // Idle: nothing to expand.
             }
@@ -493,24 +493,24 @@ class IsleOverlayController(private val context: Context) {
 
     /** Swipe down expands. Already expanded, or idle, it does nothing. */
     private fun onSwipeDown() {
-        if (stateMachine?.state() == IsleState.Compact) {
+        if (stateMachine?.state() == IsleState.COMPACT) {
             expand()
         }
     }
 
     private fun expand() {
         val machine = stateMachine ?: return
-        if (machine.state() != IsleState.Compact) return
+        if (machine.state() != IsleState.COMPACT) return
         val snapshot = currentMusic ?: return
-        if (!transition(IsleStateEvent.Expand)) return
+        if (!transition(IsleStateEvent.EXPAND)) return
         showExpanded(snapshot, animated = true)
     }
 
     private fun collapse() {
         val machine = stateMachine ?: return
-        if (machine.state() != IsleState.Expanded) return
+        if (machine.state() != IsleState.EXPANDED) return
         val snapshot = currentMusic ?: return
-        if (!transition(IsleStateEvent.Collapse)) return
+        if (!transition(IsleStateEvent.COLLAPSE)) return
         showCompact(snapshot, animated = true)
     }
 
@@ -661,7 +661,7 @@ class IsleOverlayController(private val context: Context) {
      * the cutout centre, at the idle pill's top — one shape stretching
      * sideways, never down over Otto's UI.
      */
-    private fun compactRect(view: CompactMusicView, idle: Rect): Rect {
+    private fun compactRect(view: IsleMusicViews.CompactMusicView, idle: Rect): Rect {
         val maxWidth = screenWidthPx - (2 * (COMPACT_MARGIN_DP * density)).roundToInt()
         val widthSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(idle.height(), View.MeasureSpec.EXACTLY)
@@ -677,7 +677,7 @@ class IsleOverlayController(private val context: Context) {
      * side), centred, top aligned with the idle pill — the card drops
      * from the pill. Height is the content height capped at 200dp.
      */
-    private fun expandedRect(view: ExpandedMusicView): Rect {
+    private fun expandedRect(view: IsleMusicViews.ExpandedMusicView): Rect {
         val idle = idleRect ?: return Rect(0, 0, 0, 0)
         val width = try {
             isleExpandedWidthPx(screenWidthPx, density)
