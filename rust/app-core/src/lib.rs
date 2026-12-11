@@ -842,9 +842,12 @@ impl Allowlist {
     }
 }
 
-/// Settings model: one toggle per kept feature, plus the allowlist.
-/// No size / position / colour settings in v1.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Settings model: one toggle per kept feature, plus the allowlist and the
+/// manual pill geometry overrides (Build 3). No colour settings.
+///
+/// No `Eq`: `PillGeometry` holds `f32` values, which have no total
+/// equality, so `Settings` is `PartialEq` only.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub music_enabled: bool,
     pub timer_enabled: bool,
@@ -858,6 +861,9 @@ pub struct Settings {
     pub unlock_animation_enabled: bool,
     pub lock_screen_enabled: bool,
     pub split_enabled: bool,
+    /// Manual pill size/position overrides (Build 3). Default = automatic
+    /// (the cutout-derived pill); see `PillGeometry`.
+    pub pill_geometry: PillGeometry,
     pub allowlist: Allowlist,
 }
 
@@ -876,6 +882,7 @@ impl Default for Settings {
             unlock_animation_enabled: true,
             lock_screen_enabled: true,
             split_enabled: true,
+            pill_geometry: PillGeometry::default(),
             allowlist: Allowlist::default(),
         }
     }
@@ -1004,6 +1011,246 @@ pub fn pill_rect_for_cutout(
         right,
         bottom,
     }
+}
+
+/// Manual pill size/position overrides (Build 3, Settings).
+///
+/// `width_dp` / `height_dp` replace the automatic size when `Some`;
+/// `None` means "automatic" (the cutout-derived value from
+/// `pill_rect_for_cutout`). Offsets shift the pill from its automatic
+/// position, in dp; 0 means no shift. Everything is in dp so the same
+/// geometry survives a density change; the shell converts with the live
+/// density when it applies the rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillGeometry {
+    pub width_dp: Option<f32>,
+    pub height_dp: Option<f32>,
+    pub offset_x_dp: f32,
+    pub offset_y_dp: f32,
+}
+
+impl Default for PillGeometry {
+    fn default() -> Self {
+        Self {
+            width_dp: None,
+            height_dp: None,
+            offset_x_dp: 0.0,
+            offset_y_dp: 0.0,
+        }
+    }
+}
+
+impl PillGeometry {
+    /// True when nothing is overridden and both offsets are zero — the
+    /// automatic pill, exactly as `pill_rect_for_cutout` computes it.
+    /// (`-0.0` counts as zero: `-0.0 == 0.0` in Rust.)
+    pub fn is_default(&self) -> bool {
+        self.width_dp.is_none()
+            && self.height_dp.is_none()
+            && self.offset_x_dp == 0.0
+            && self.offset_y_dp == 0.0
+    }
+}
+
+/// Idle pill rect with the manual size/position overrides applied
+/// (Build 3).
+///
+/// - Base = `pill_rect_for_cutout(...)` with the same arguments.
+/// - Default geometry (no overrides, zero offsets) returns the base rect
+///   EXACTLY — no rounding drift from re-deriving the centre or size.
+/// - Otherwise: width = the `width_dp` override converted with the
+///   density (rounded to px) or the base width; height likewise; the rect
+///   is centred on the base rect's centre plus the offsets converted with
+///   the density.
+/// - Hard clamps (never violated, whatever the overrides say): left >= 0,
+///   right <= screen width, top >= 0, bottom <= status-bar height (never
+///   taller than the status bar — the Otto non-interference rule), width
+///   and height at least 1px. A width override wider than the screen pins
+///   to the screen; a height override taller than the status bar pins to
+///   the status bar. Density <= 0 behaves as 1.0, the same convention as
+///   `pill_rect_for_cutout`. Non-finite override values are treated as
+///   unset (width/height) or zero (offsets).
+pub fn effective_pill_rect(
+    cutout: Rect,
+    status_bar_height_px: i32,
+    screen_width_px: i32,
+    screen_height_px: i32,
+    density: f32,
+    geometry: PillGeometry,
+) -> Rect {
+    let base = pill_rect_for_cutout(
+        cutout,
+        status_bar_height_px,
+        screen_width_px,
+        screen_height_px,
+        density,
+    );
+    if geometry.is_default() {
+        return base;
+    }
+    let density = if density > 0.0 { density } else { 1.0 };
+    let screen_width_px = screen_width_px.max(0);
+    let status_bar_height_px = status_bar_height_px.max(0);
+
+    // Non-finite overrides are nonsense from a slider: treat them as
+    // unset (size) or zero (offset) rather than letting a NaN through the
+    // float-to-int cast (which saturates to 0).
+    let width_dp = geometry.width_dp.filter(|w| w.is_finite());
+    let height_dp = geometry.height_dp.filter(|h| h.is_finite());
+    let offset_x_dp = if geometry.offset_x_dp.is_finite() {
+        geometry.offset_x_dp
+    } else {
+        0.0
+    };
+    let offset_y_dp = if geometry.offset_y_dp.is_finite() {
+        geometry.offset_y_dp
+    } else {
+        0.0
+    };
+
+    // Size: override (rounded to px) or the automatic base size. Never
+    // 0 or negative — pin to 1px. Wider than the screen pins to the
+    // screen; taller than the status bar pins to the status bar.
+    let mut width = match width_dp {
+        Some(w) => (w * density).round() as i32,
+        None => base.width(),
+    }
+    .max(1);
+    if width > screen_width_px {
+        width = screen_width_px.max(1);
+    }
+    let mut height = match height_dp {
+        Some(h) => (h * density).round() as i32,
+        None => base.height(),
+    }
+    .max(1);
+    if height > status_bar_height_px {
+        height = status_bar_height_px.max(1);
+    }
+
+    // Position: centred on the base rect's centre plus the offsets.
+    // `left + width` (not centre + half-width) keeps the width exact when
+    // the pixel width is odd — the same convention as pill_rect_for_cutout.
+    let centre_x = (base.left + base.right) / 2;
+    let centre_y = (base.top + base.bottom) / 2;
+    let offset_x = (offset_x_dp * density).round() as i32;
+    let offset_y = (offset_y_dp * density).round() as i32;
+    let mut left = centre_x + offset_x - width / 2;
+    let mut top = centre_y + offset_y - height / 2;
+    // Shift the rect back inside, preserving its size. (A degenerate
+    // zero-width screen or zero-height status bar cannot hold both the
+    // >= 1px size rule and the bounds rule; size wins there.)
+    if left < 0 {
+        left = 0;
+    }
+    if left + width > screen_width_px {
+        left = (screen_width_px - width).max(0);
+    }
+    if top < 0 {
+        top = 0;
+    }
+    if top + height > status_bar_height_px {
+        top = (status_bar_height_px - height).max(0);
+    }
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Persistence format for `PillGeometry` (Build 3): a versioned
+/// `key=value` text string, std-only, no serde.
+///
+/// ```text
+/// v1;w=120.5;h=;x=8;y=-4.25
+/// ```
+///
+/// Keys: `w` = width override in dp (empty = automatic / `None`),
+/// `h` = height override in dp (empty = automatic), `x` = horizontal
+/// offset in dp, `y` = vertical offset in dp. All four keys are always
+/// written, so the string is stable across writes; `f32` values use
+/// Rust's `Display`, whose shortest round-trip form parses back to the
+/// exact same bits.
+///
+/// Migration-safe by construction: decode ignores unknown keys, missing
+/// keys fall back to defaults, and anything without the exact `v1;`
+/// prefix — garbage, an empty string, a future version — decodes to the
+/// default geometry. Decode never panics on any input. Non-finite values
+/// are not representable: encode writes them as unset (`w`/`h`) or `0`
+/// (`x`/`y`), and decode ignores a non-finite value for its key.
+pub fn pill_geometry_encode(geometry: &PillGeometry) -> String {
+    fn fmt_opt(v: Option<f32>) -> String {
+        match v.filter(|x| x.is_finite()) {
+            Some(x) => format!("{x}"),
+            None => String::new(),
+        }
+    }
+    fn fmt_num(v: f32) -> String {
+        if v.is_finite() {
+            format!("{v}")
+        } else {
+            "0".to_string()
+        }
+    }
+    format!(
+        "v1;w={};h={};x={};y={}",
+        fmt_opt(geometry.width_dp),
+        fmt_opt(geometry.height_dp),
+        fmt_num(geometry.offset_x_dp),
+        fmt_num(geometry.offset_y_dp),
+    )
+}
+
+/// Decode a string written by [`pill_geometry_encode`]. See that function
+/// for the format and the migration guarantees. Never panics.
+pub fn pill_geometry_decode(encoded: &str) -> PillGeometry {
+    let mut geometry = PillGeometry::default();
+    let mut parts = encoded.split(';');
+    if parts.next().map(str::trim) != Some("v1") {
+        return geometry;
+    }
+    for part in parts {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "w" => geometry.width_dp = parse_opt_dp(value),
+            "h" => geometry.height_dp = parse_opt_dp(value),
+            "x" => {
+                if let Some(v) = parse_dp(value) {
+                    geometry.offset_x_dp = v;
+                }
+            }
+            "y" => {
+                if let Some(v) = parse_dp(value) {
+                    geometry.offset_y_dp = v;
+                }
+            }
+            _ => {} // Unknown key: ignored (forward compatibility).
+        }
+    }
+    geometry
+}
+
+/// Parse one dp value for `w`/`h`: empty means "unset" (`None`); an
+/// unparsable or non-finite value is `None` too, so the caller falls back
+/// to the default for that key.
+fn parse_opt_dp(value: &str) -> Option<f32> {
+    if value.is_empty() {
+        None
+    } else {
+        parse_dp(value)
+    }
+}
+
+/// Parse one dp value, accepting only finite numbers. (`"1e999"` parses
+/// to infinity in Rust — the finiteness check catches that too.)
+fn parse_dp(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// Expanded card width: screen width minus 24dp total (12dp each side).
@@ -1496,6 +1743,438 @@ mod tests {
             (200.0f32 * 2.625).round() as i32
         );
         assert_eq!(expanded_height_cap_px(1.0), 200);
+    }
+
+    // -- pill geometry overrides (Build 3) -------------------------------
+
+    /// Pixel 10a case shared by the override tests: 1080x2400 @ 2.625,
+    /// centred punch-hole 510..570 x 0..60, status bar 84px.
+    fn pixel_10a_cutout() -> Rect {
+        Rect {
+            left: 510,
+            top: 0,
+            right: 570,
+            bottom: 60,
+        }
+    }
+
+    fn pixel_10a_args() -> (Rect, i32, i32, i32, f32) {
+        (pixel_10a_cutout(), 84, 1080, 2400, 2.625)
+    }
+
+    fn effective_default() -> Rect {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        effective_pill_rect(cutout, bar, w, h, d, PillGeometry::default())
+    }
+
+    #[test]
+    fn pill_geometry_default_returns_base_rect_exactly() {
+        // Pixel 10a case: default geometry must be bit-for-bit the
+        // automatic pill — no rounding drift from re-deriving anything.
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        assert_eq!(effective_default(), base);
+        // An explicitly constructed default is the same geometry.
+        let explicit = PillGeometry {
+            width_dp: None,
+            height_dp: None,
+            offset_x_dp: 0.0,
+            offset_y_dp: 0.0,
+        };
+        assert!(explicit.is_default());
+        assert_eq!(
+            effective_pill_rect(cutout, bar, w, h, d, explicit),
+            base
+        );
+        // And on an off-centre cutout: the pill still follows the cutout
+        // centre exactly, not the screen centre.
+        let off_centre = Rect {
+            left: 370,
+            top: 0,
+            right: 430,
+            bottom: 60,
+        };
+        let base_off = pill_rect_for_cutout(off_centre, bar, w, h, d);
+        assert_eq!(
+            effective_pill_rect(off_centre, bar, w, h, d, PillGeometry::default()),
+            base_off
+        );
+        assert_eq!((base_off.left + base_off.right) / 2, 400);
+        // Density <= 0 behaves as 1.0, the same convention as
+        // pill_rect_for_cutout — including for the default fast path.
+        let base_d0 = pill_rect_for_cutout(cutout, bar, w, h, 0.0);
+        assert_eq!(
+            effective_pill_rect(cutout, bar, w, h, 0.0, PillGeometry::default()),
+            base_d0
+        );
+        assert_eq!(base_d0.width(), 120, "density 0 -> 1.0, so 120dp = 120px");
+    }
+
+    #[test]
+    fn pill_geometry_width_override_changes_only_width() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        let g = PillGeometry {
+            width_dp: Some(160.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        // 160dp @ 2.625 = 420px exactly; nothing else moves.
+        assert_eq!(pill.width(), 420);
+        assert_eq!(pill.height(), base.height());
+        assert_eq!(pill.top, base.top);
+        assert_eq!(pill.bottom, base.bottom);
+        assert_eq!((pill.left + pill.right) / 2, 540, "still centred on 540");
+        assert_eq!(pill.left, 540 - 420 / 2);
+        assert_eq!(pill.right, pill.left + 420);
+        // DISCRIMINATION CHECK: this test FAILS if the width override is
+        // ignored (pill stays 315px) or if it re-centres on the screen
+        // instead of the cutout — try the off-centre cutout.
+        let off_centre = Rect {
+            left: 370,
+            top: 0,
+            right: 430,
+            bottom: 60,
+        };
+        let pill_off = effective_pill_rect(off_centre, bar, w, h, d, g);
+        assert_eq!(pill_off.width(), 420);
+        assert_eq!((pill_off.left + pill_off.right) / 2, 400);
+        // A narrower override shrinks the pill the same way.
+        let narrow = PillGeometry {
+            width_dp: Some(80.0),
+            ..PillGeometry::default()
+        };
+        let pill_narrow = effective_pill_rect(cutout, bar, w, h, d, narrow);
+        assert_eq!(pill_narrow.width(), (80.0f32 * 2.625).round() as i32);
+        assert_eq!((pill_narrow.left + pill_narrow.right) / 2, 540);
+        assert_eq!(pill_narrow.height(), base.height());
+    }
+
+    #[test]
+    fn pill_geometry_height_override_changes_only_height() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        let g = PillGeometry {
+            height_dp: Some(20.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        // 20dp @ 2.625 = 52.5 -> 53px; nothing else moves.
+        assert_eq!(pill.height(), 53);
+        assert_ne!(pill.height(), base.height(), "height must actually change");
+        assert_eq!(pill.width(), base.width());
+        assert_eq!(pill.left, base.left);
+        assert_eq!(pill.right, base.right);
+        // Still centred vertically on the base centre (35).
+        assert_eq!((pill.top + pill.bottom) / 2, (base.top + base.bottom) / 2);
+        assert_eq!(pill.top, 35 - 53 / 2);
+        assert_eq!(pill.bottom, pill.top + 53);
+    }
+
+    #[test]
+    fn pill_geometry_offsets_shift_by_the_right_pixels() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        // +8dp x = +21px exactly (8 * 2.625); width/height untouched.
+        let g = PillGeometry {
+            offset_x_dp: 8.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.left, base.left + 21);
+        assert_eq!(pill.right, base.right + 21);
+        assert_eq!(pill.top, base.top);
+        assert_eq!(pill.bottom, base.bottom);
+        assert_eq!((pill.left + pill.right) / 2, 540 + 21);
+        // -8dp x shifts the other way by the same amount.
+        let g = PillGeometry {
+            offset_x_dp: -8.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.left, base.left - 21);
+        assert_eq!(pill.right, base.right - 21);
+        // +2dp y = +5px (2 * 2.625 = 5.25, rounded); x untouched.
+        let g = PillGeometry {
+            offset_y_dp: 2.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, base.top + 5);
+        assert_eq!(pill.bottom, base.bottom + 5);
+        assert_eq!(pill.left, base.left);
+        assert_eq!(pill.right, base.right);
+        // -2dp y: the base pill starts at the top edge, so shrink the
+        // height first to leave room for a visible upward shift.
+        let g = PillGeometry {
+            height_dp: Some(10.0),
+            offset_y_dp: -2.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.height(), (10.0f32 * 2.625).round() as i32); // 26px
+        assert_eq!(pill.top, 35 - 5 - 26 / 2); // centre 35, -5px, half 13
+        assert_eq!(pill.bottom, pill.top + 26);
+        // Combined: size + both offsets at once.
+        let g = PillGeometry {
+            width_dp: Some(160.0),
+            height_dp: Some(20.0),
+            offset_x_dp: 8.0,
+            offset_y_dp: 2.0,
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.width(), 420);
+        assert_eq!(pill.height(), 53);
+        assert_eq!((pill.left + pill.right) / 2, 540 + 21);
+        assert_eq!((pill.top + pill.bottom) / 2, 35 + 5);
+    }
+
+    #[test]
+    fn pill_geometry_clamps_oversize_overrides() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        // Width override wider than the screen pins to the screen.
+        let g = PillGeometry {
+            width_dp: Some(500.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.left, 0);
+        assert_eq!(pill.right, 1080);
+        assert_eq!(pill.width(), 1080);
+        assert_eq!(pill.height(), base.height());
+        // Height override taller than the status bar pins to the bar.
+        let g = PillGeometry {
+            height_dp: Some(40.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, 0);
+        assert_eq!(pill.bottom, 84);
+        assert_eq!(pill.height(), 84);
+        assert_eq!(pill.width(), base.width());
+        // A zero or negative size override never yields a 0/negative
+        // rect: it pins to 1px.
+        for bad in [0.0, -10.0] {
+            let g = PillGeometry {
+                width_dp: Some(bad),
+                ..PillGeometry::default()
+            };
+            let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+            assert_eq!(pill.width(), 1, "width override {bad}dp must pin to 1px");
+            assert!(pill.left >= 0 && pill.right <= 1080);
+            let g = PillGeometry {
+                height_dp: Some(bad),
+                ..PillGeometry::default()
+            };
+            let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+            assert_eq!(pill.height(), 1, "height override {bad}dp must pin to 1px");
+            assert!(pill.top >= 0 && pill.bottom <= 84);
+        }
+    }
+
+    #[test]
+    fn pill_geometry_clamps_large_offsets_inside_screen_and_bar() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        // +400dp x would push the pill far past the right edge: it stops
+        // flush against it, keeping its width.
+        let g = PillGeometry {
+            offset_x_dp: 400.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.right, 1080);
+        assert_eq!(pill.left, 1080 - base.width());
+        assert_eq!(pill.width(), base.width());
+        // -400dp x stops flush against the left edge.
+        let g = PillGeometry {
+            offset_x_dp: -400.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.left, 0);
+        assert_eq!(pill.right, base.width());
+        // +400dp y stops flush against the bottom of the status bar.
+        let g = PillGeometry {
+            offset_y_dp: 400.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.bottom, 84);
+        assert_eq!(pill.top, 84 - base.height());
+        assert_eq!(pill.height(), base.height());
+        // -400dp y stops flush against the top edge.
+        let g = PillGeometry {
+            offset_y_dp: -400.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, 0);
+        assert_eq!(pill.bottom, base.height());
+    }
+
+    #[test]
+    fn pill_geometry_density_zero_behaves_as_one_for_overrides() {
+        let (cutout, bar, w, h, _) = pixel_10a_args();
+        let g = PillGeometry {
+            width_dp: Some(100.0),
+            offset_x_dp: 10.0,
+            ..PillGeometry::default()
+        };
+        // Density 0 -> 1.0: 100dp = 100px, +10dp = +10px.
+        let pill = effective_pill_rect(cutout, bar, w, h, 0.0, g);
+        assert_eq!(pill.width(), 100);
+        let base_d0 = pill_rect_for_cutout(cutout, bar, w, h, 0.0);
+        assert_eq!((pill.left + pill.right) / 2, (base_d0.left + base_d0.right) / 2 + 10);
+        let pill_neg = effective_pill_rect(cutout, bar, w, h, -2.0, g);
+        assert_eq!(pill_neg, pill, "negative density also behaves as 1.0");
+    }
+
+    #[test]
+    fn pill_geometry_encode_decode_round_trips() {
+        let cases = [
+            PillGeometry::default(),
+            PillGeometry {
+                width_dp: Some(120.0),
+                height_dp: None,
+                offset_x_dp: 0.0,
+                offset_y_dp: 0.0,
+            },
+            PillGeometry {
+                width_dp: None,
+                height_dp: Some(24.5),
+                offset_x_dp: -8.25,
+                offset_y_dp: 3.75,
+            },
+            PillGeometry {
+                width_dp: Some(160.0),
+                height_dp: Some(20.0),
+                offset_x_dp: 8.0,
+                offset_y_dp: -2.0,
+            },
+            // Awkward values: tiny fractions, large offsets, -0.0.
+            PillGeometry {
+                width_dp: Some(0.1),
+                height_dp: Some(333.333),
+                offset_x_dp: -0.5,
+                offset_y_dp: 1000.0,
+            },
+            PillGeometry {
+                width_dp: Some(-0.0),
+                height_dp: Some(0.0),
+                offset_x_dp: -0.0,
+                offset_y_dp: 0.0,
+            },
+        ];
+        for g in cases {
+            let encoded = pill_geometry_encode(&g);
+            assert_eq!(
+                pill_geometry_decode(&encoded),
+                g,
+                "round-trip failed for {encoded}"
+            );
+        }
+        // The format itself is pinned: keys in w/h/x/y order, empty means
+        // automatic, whole numbers print without a decimal point.
+        assert_eq!(
+            pill_geometry_encode(&PillGeometry {
+                width_dp: Some(120.5),
+                height_dp: None,
+                offset_x_dp: 8.0,
+                offset_y_dp: -4.25,
+            }),
+            "v1;w=120.5;h=;x=8;y=-4.25"
+        );
+        assert_eq!(
+            pill_geometry_encode(&PillGeometry::default()),
+            "v1;w=;h=;x=0;y=0"
+        );
+    }
+
+    #[test]
+    fn pill_geometry_decode_garbage_returns_default_without_panicking() {
+        // Garbage, empty, wrong version, missing version prefix: default.
+        for bad in [
+            "",
+            "garbage",
+            "v2;w=120;x=5",
+            "v1",
+            "w=120;x=5",
+            "V1;w=120",
+            "v1;w=abc;x=def",
+            "v1;w=NaN;x=inf",
+            "v1;w=1e999;x=-1e999",
+            ";;;",
+            "v1;w=",
+            "v1;=5",
+            "v1;w=120.5.6",
+            "v1;w=\u{1F600}",
+            "v1;w=120\0",
+        ] {
+            assert_eq!(
+                pill_geometry_decode(bad),
+                PillGeometry::default(),
+                "input {bad:?} must decode to the default geometry"
+            );
+        }
+        // Partial input: known keys apply, missing keys stay default.
+        assert_eq!(
+            pill_geometry_decode("v1;w=120"),
+            PillGeometry {
+                width_dp: Some(120.0),
+                ..PillGeometry::default()
+            }
+        );
+        // Unknown keys are ignored; known keys beside them still apply.
+        assert_eq!(
+            pill_geometry_decode("v1;w=100;future=42;zzz=hello;x=-3.5"),
+            PillGeometry {
+                width_dp: Some(100.0),
+                height_dp: None,
+                offset_x_dp: -3.5,
+                offset_y_dp: 0.0,
+            }
+        );
+        // A duplicate key: the last value wins.
+        assert_eq!(
+            pill_geometry_decode("v1;w=100;w=150"),
+            PillGeometry {
+                width_dp: Some(150.0),
+                ..PillGeometry::default()
+            }
+        );
+        // Whitespace around keys/values is forgiven.
+        assert_eq!(
+            pill_geometry_decode("v1 ; w = 120 ; x = -3.5 "),
+            PillGeometry {
+                width_dp: Some(120.0),
+                height_dp: None,
+                offset_x_dp: -3.5,
+                offset_y_dp: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn pill_geometry_encode_sanitises_non_finite_values() {
+        // Non-finite values are not representable: encode writes them as
+        // unset / 0, so the encoded form decodes back to that sanitised
+        // geometry instead of carrying a NaN through.
+        let g = PillGeometry {
+            width_dp: Some(f32::NAN),
+            height_dp: Some(f32::INFINITY),
+            offset_x_dp: f32::INFINITY,
+            offset_y_dp: f32::NEG_INFINITY,
+        };
+        assert_eq!(pill_geometry_encode(&g), "v1;w=;h=;x=0;y=0");
+        assert_eq!(pill_geometry_decode(&pill_geometry_encode(&g)), PillGeometry::default());
+    }
+
+    #[test]
+    fn settings_default_pill_geometry_is_automatic() {
+        assert_eq!(Settings::default().pill_geometry, PillGeometry::default());
+        assert!(Settings::default().pill_geometry.is_default());
     }
 
     // -- spring -----------------------------------------------------------

@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -68,8 +69,19 @@ class MainActivity : ComponentActivity() {
     /** Bumped in onResume so permission states re-read after a Settings trip. */
     private var refreshTick by mutableIntStateOf(0)
 
+    /**
+     * True once the island's two must-have grants (overlay permission AND
+     * the accessibility service) have both been held at the same time.
+     * Read from [IsleSettingsStore] in onCreate; flips to true in onResume
+     * once both are granted, which routes the activity to the Settings
+     * screen. Never flips back: a later revocation is shown in Settings,
+     * never by re-running the onboarding.
+     */
+    private var setupComplete by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setupComplete = IsleSettingsStore.isSetupComplete(this)
         setContent {
             MaterialTheme(
                 colorScheme = MaterialTheme.colorScheme.copy(
@@ -87,7 +99,11 @@ class MainActivity : ComponentActivity() {
                 ),
                 typography = IsleTypography.materialTypography(),
             ) {
-                OnboardingScreen(activity = this, refreshTick = refreshTick)
+                if (setupComplete) {
+                    IsleSettingsScreen(activity = this, refreshTick = refreshTick)
+                } else {
+                    OnboardingScreen(activity = this, refreshTick = refreshTick)
+                }
             }
         }
     }
@@ -106,6 +122,18 @@ class MainActivity : ComponentActivity() {
         // earlier (Android 15), retry now that the app is user-visible.
         if (IsleStateHolder.overlayVisible && !IsleForegroundService.isRunning) {
             IsleForegroundService.start(this)
+        }
+        // Setup completes the first time the two must-have grants are both
+        // held: overlay permission AND the accessibility service.
+        // Notification access is optional (music just stays off) and
+        // battery is a keep-alive nicety — neither gates setup. Once set,
+        // the flag is never cleared: a later revocation is shown in
+        // Settings instead of re-running the whole onboarding.
+        if (!IsleSettingsStore.isSetupComplete(this) &&
+            Settings.canDrawOverlays(this) && isAccessibilityServiceEnabled()
+        ) {
+            IsleSettingsStore.markSetupComplete(this)
+            setupComplete = true
         }
     }
 

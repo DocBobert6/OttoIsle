@@ -23,8 +23,8 @@ android {
         applicationId = "app.otto.isle"
         minSdk = 31
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.0"
+        versionCode = 4
+        versionName = "0.3.0"
 
         ndk {
             // Pixel 10a is arm64; x86_64 covers the emulator.

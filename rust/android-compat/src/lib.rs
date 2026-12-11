@@ -21,10 +21,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use app_core::{
-    dominant_accent_color, expanded_height_cap_px, expanded_width_px, media_position_now,
-    media_progress, media_seek_clamped, pill_rect_for_cutout, spring_params, spring_progress,
+    dominant_accent_color, effective_pill_rect, expanded_height_cap_px, expanded_width_px,
+    media_position_now, media_progress, media_seek_clamped, pill_geometry_decode,
+    pill_geometry_encode, pill_rect_for_cutout, spring_params, spring_progress,
     transient_duration_ms, IslandActivity, IslandEvent, IslandSet, IslandState, IslandStateMachine,
-    Kind, Placement, Rect,
+    Kind, PillGeometry, Placement, Rect,
 };
 
 /// Activity kinds (PLAN §2 — only kinds Robert kept for v1).
@@ -262,6 +263,43 @@ pub struct SpringParams {
     pub damping_ratio: f32,
 }
 
+/// Manual pill size/position overrides (Build 3, Settings) — the UniFFI
+/// mirror of `app_core::PillGeometry`. `width_dp` / `height_dp` replace
+/// the automatic size when `Some`; `None` means automatic (the
+/// cutout-derived value). Offsets shift the pill from its automatic
+/// position, in dp; 0 means no shift. No new enum is introduced here —
+/// records are unaffected by the UniFFI Kotlin enum-variant uppercasing
+/// that bit the Build 2 music work.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct IslePillGeometry {
+    pub width_dp: Option<f32>,
+    pub height_dp: Option<f32>,
+    pub offset_x_dp: f32,
+    pub offset_y_dp: f32,
+}
+
+impl From<IslePillGeometry> for PillGeometry {
+    fn from(geometry: IslePillGeometry) -> Self {
+        PillGeometry {
+            width_dp: geometry.width_dp,
+            height_dp: geometry.height_dp,
+            offset_x_dp: geometry.offset_x_dp,
+            offset_y_dp: geometry.offset_y_dp,
+        }
+    }
+}
+
+impl From<PillGeometry> for IslePillGeometry {
+    fn from(geometry: PillGeometry) -> Self {
+        IslePillGeometry {
+            width_dp: geometry.width_dp,
+            height_dp: geometry.height_dp,
+            offset_x_dp: geometry.offset_x_dp,
+            offset_y_dp: geometry.offset_y_dp,
+        }
+    }
+}
+
 /// The core's version string.
 #[uniffi::export]
 pub fn isle_core_version() -> String {
@@ -305,6 +343,64 @@ pub fn isle_snapshot_for_cutout(
         pill_bottom_px: pill.bottom,
         visible: true,
     }
+}
+
+/// Idle snapshot for a cutout rect with the manual pill size/position
+/// overrides applied (Build 3, Settings). Identical shape to
+/// `isle_snapshot_for_cutout` — state Idle, visible true — but the pill
+/// rect comes from `app_core::effective_pill_rect` with the geometry, so
+/// a default geometry returns exactly the automatic rect and overrides
+/// resize / shift it within the same hard clamps (never wider than the
+/// screen, never taller than the status bar).
+#[uniffi::export]
+pub fn isle_snapshot_for_cutout_with_geometry(
+    cutout_left: i32,
+    cutout_top: i32,
+    cutout_right: i32,
+    cutout_bottom: i32,
+    status_bar_height_px: i32,
+    screen_width_px: i32,
+    screen_height_px: i32,
+    density: f32,
+    geometry: IslePillGeometry,
+) -> IsleSnapshot {
+    let cutout = Rect {
+        left: cutout_left,
+        top: cutout_top,
+        right: cutout_right,
+        bottom: cutout_bottom,
+    };
+    let pill = effective_pill_rect(
+        cutout,
+        status_bar_height_px,
+        screen_width_px,
+        screen_height_px,
+        density,
+        PillGeometry::from(geometry),
+    );
+    IsleSnapshot {
+        state: IsleState::Idle,
+        pill_left_px: pill.left,
+        pill_top_px: pill.top,
+        pill_right_px: pill.right,
+        pill_bottom_px: pill.bottom,
+        visible: true,
+    }
+}
+
+/// Encode a pill geometry to its versioned persistence string (Build 3,
+/// Settings). Thin wrapper over `app_core::pill_geometry_encode`.
+#[uniffi::export]
+pub fn isle_pill_geometry_encode(geometry: IslePillGeometry) -> String {
+    pill_geometry_encode(&PillGeometry::from(geometry))
+}
+
+/// Decode a pill geometry from its persistence string (Build 3,
+/// Settings). Thin wrapper over `app_core::pill_geometry_decode` — never
+/// panics; garbage decodes to the default geometry.
+#[uniffi::export]
+pub fn isle_pill_geometry_decode(encoded: String) -> IslePillGeometry {
+    IslePillGeometry::from(pill_geometry_decode(&encoded))
 }
 
 /// Priority rank of a kind in the decided order: Calls 0, Timer 1,
@@ -651,5 +747,138 @@ mod tests {
             IslePlacement::NotPersistent
         );
         assert_eq!(set.rendered_count(), 0);
+    }
+
+    // -- pill geometry (Build 3, Settings) ---------------------------------
+
+    fn default_geometry() -> IslePillGeometry {
+        IslePillGeometry {
+            width_dp: None,
+            height_dp: None,
+            offset_x_dp: 0.0,
+            offset_y_dp: 0.0,
+        }
+    }
+
+    #[test]
+    fn snapshot_with_default_geometry_matches_plain_snapshot() {
+        // Pixel 10a case: cutout 510..570 x 0..60, status bar 84,
+        // 1080x2400 @ 2.625. A default geometry must return exactly the
+        // automatic rect — no rounding drift.
+        let plain = isle_snapshot_for_cutout(510, 0, 570, 60, 84, 1080, 2400, 2.625);
+        let with_geometry = isle_snapshot_for_cutout_with_geometry(
+            510,
+            0,
+            570,
+            60,
+            84,
+            1080,
+            2400,
+            2.625,
+            default_geometry(),
+        );
+        assert_eq!(with_geometry, plain);
+        assert_eq!(with_geometry.state, IsleState::Idle);
+        assert!(with_geometry.visible);
+    }
+
+    #[test]
+    fn snapshot_width_override_changes_only_the_width() {
+        let base = isle_snapshot_for_cutout(510, 0, 570, 60, 84, 1080, 2400, 2.625);
+        let wide = isle_snapshot_for_cutout_with_geometry(
+            510,
+            0,
+            570,
+            60,
+            84,
+            1080,
+            2400,
+            2.625,
+            IslePillGeometry {
+                width_dp: Some(200.0),
+                ..default_geometry()
+            },
+        );
+        // 200dp @ 2.625 = 525px, still centred on the cutout centre (540);
+        // height and vertical position are untouched.
+        assert_eq!(wide.pill_right_px - wide.pill_left_px, 525);
+        assert_eq!((wide.pill_left_px + wide.pill_right_px) / 2, 540);
+        assert_eq!(wide.pill_top_px, base.pill_top_px);
+        assert_eq!(wide.pill_bottom_px, base.pill_bottom_px);
+        assert_eq!(wide.state, IsleState::Idle);
+        assert!(wide.visible);
+    }
+
+    #[test]
+    fn snapshot_offset_moves_the_rect() {
+        let base = isle_snapshot_for_cutout(510, 0, 570, 60, 84, 1080, 2400, 2.625);
+        let moved = isle_snapshot_for_cutout_with_geometry(
+            510,
+            0,
+            570,
+            60,
+            84,
+            1080,
+            2400,
+            2.625,
+            IslePillGeometry {
+                offset_x_dp: 10.0,
+                offset_y_dp: 4.0,
+                ..default_geometry()
+            },
+        );
+        // 10dp right = 26px (10 * 2.625 rounds to 26); 4dp down = 11px
+        // (4 * 2.625 = 10.5 rounds to 11). Size is unchanged.
+        assert_eq!(moved.pill_left_px, base.pill_left_px + 26);
+        assert_eq!(moved.pill_right_px, base.pill_right_px + 26);
+        assert_eq!(moved.pill_top_px, base.pill_top_px + 11);
+        assert_eq!(moved.pill_bottom_px, base.pill_bottom_px + 11);
+        assert_eq!(
+            moved.pill_right_px - moved.pill_left_px,
+            base.pill_right_px - base.pill_left_px
+        );
+        assert_eq!(
+            moved.pill_bottom_px - moved.pill_top_px,
+            base.pill_bottom_px - base.pill_top_px
+        );
+    }
+
+    #[test]
+    fn pill_geometry_encode_decode_round_trips_through_the_facade() {
+        // Overrides plus a None field survive the round trip exactly.
+        let geometry = IslePillGeometry {
+            width_dp: Some(120.5),
+            height_dp: None,
+            offset_x_dp: 8.0,
+            offset_y_dp: -4.25,
+        };
+        let encoded = isle_pill_geometry_encode(geometry);
+        assert_eq!(isle_pill_geometry_decode(encoded), geometry);
+        // The default geometry round-trips too, with both sizes unset.
+        let encoded_default = isle_pill_geometry_encode(default_geometry());
+        assert_eq!(
+            isle_pill_geometry_decode(encoded_default),
+            default_geometry()
+        );
+    }
+
+    #[test]
+    fn pill_geometry_decode_garbage_returns_default() {
+        assert_eq!(
+            isle_pill_geometry_decode("".to_string()),
+            default_geometry()
+        );
+        assert_eq!(
+            isle_pill_geometry_decode("not a geometry at all".to_string()),
+            default_geometry()
+        );
+        assert_eq!(
+            isle_pill_geometry_decode("v2;w=120;h=40;x=8;y=0".to_string()),
+            default_geometry()
+        );
+        assert_eq!(
+            isle_pill_geometry_decode("v1;w=banana;h=;x=;y=".to_string()),
+            default_geometry()
+        );
     }
 }

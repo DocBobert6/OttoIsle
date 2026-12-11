@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Handler
@@ -26,7 +27,7 @@ import app.otto.isle.core.isleExpandedHeightCapPx
 import app.otto.isle.core.isleExpandedWidthPx
 import app.otto.isle.core.isleMediaPositionNow
 import app.otto.isle.core.isleMediaSeekClamped
-import app.otto.isle.core.isleSnapshotForCutout
+import app.otto.isle.core.isleSnapshotForCutoutWithGeometry
 import app.otto.isle.core.isleSpringCurve
 import kotlin.math.roundToInt
 
@@ -122,13 +123,14 @@ object IsleCutoutStore {
 }
 
 /**
- * Owns the overlay window and the island (PLAN §7, Builds 1–2).
+ * Owns the overlay window and the island (PLAN §7, Builds 1–3).
  *
  * Reads the cutout rect the app measured from its own window and stored
  * in [IsleCutoutStore] — never the service's own window metrics, which do
  * not give the true on-screen cutout position on the Pixel 10a (v0.1.1
  * device gate) — sanity-checks it against the screen, asks the Rust core
- * for the snapshot ([isleSnapshotForCutout]), and renders the island as
+ * for the snapshot ([isleSnapshotForCutoutWithGeometry], with the stored
+ * manual pill geometry from [IsleSettingsStore]), and renders the island as
  * plain Views in one window: the idle pill (a plain [View] with the
  * rounded-rectangle [R.drawable.isle_pill] background: pure black
  * `#000000`, rounded pill, exactly the snapshot rect — no text, no
@@ -215,6 +217,20 @@ class IsleOverlayController(private val context: Context) {
     private val musicListener: (MusicSnapshot?) -> Unit = { snapshot ->
         mainHandler.post { onMusicUpdate(snapshot) }
     }
+
+    /**
+     * Watches the Settings store for manual pill-geometry changes (Build 3).
+     * The listener fires on the thread that saved the change, so the
+     * refresh is posted to the main thread. Registered in [show],
+     * unregistered in [hide]; a geometry change while the overlay is
+     * hidden is picked up by the next [show] anyway.
+     */
+    private val geometryListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == IsleSettingsStore.KEY_GEOMETRY) {
+                mainHandler.post { refreshGeometry() }
+            }
+        }
 
     private val positionTicker = object : Runnable {
         override fun run() {
@@ -350,6 +366,10 @@ class IsleOverlayController(private val context: Context) {
         // session, never from a stored track.
         IsleMusicState.addListener(musicListener)
         IsleMusicState.current?.let { live -> mainHandler.post { onMusicUpdate(live) } }
+        // Watch for manual pill-geometry changes from Settings (Build 3):
+        // a slider drag refreshes the island live, with no relaunch.
+        IsleSettingsStore.sharedPreferences(context)
+            .registerOnSharedPreferenceChangeListener(geometryListener)
         // Android 15 rule: the overlay window is visible NOW, so the
         // foreground service may start. Never the reverse order.
         IsleForegroundService.start(context)
@@ -371,6 +391,8 @@ class IsleOverlayController(private val context: Context) {
         windowAnimator = null
         stopPositionTicker()
         IsleMusicState.removeListener(musicListener)
+        IsleSettingsStore.sharedPreferences(context)
+            .unregisterOnSharedPreferenceChangeListener(geometryListener)
         IsleStateHolder.overlayVisible = false
         try {
             windowManager.removeView(root)
@@ -824,8 +846,74 @@ class IsleOverlayController(private val context: Context) {
     }
 
     /**
+     * Live geometry refresh (Build 3): the Settings sliders wrote a new
+     * manual pill geometry, so recompute the idle rect from the stored
+     * cutout + new geometry and apply it for the current state.
+     *
+     * Idle applies the new idle rect IMMEDIATELY — no morph, so a slider
+     * drag reads as the pill following the finger. Compact recomputes its
+     * rect from the new idle rect (same [compactRect] as a fresh show);
+     * Expanded recomputes its rect the same way. Any in-flight morph is
+     * cancelled first so the new rect applies cleanly.
+     *
+     * On any native-call failure the old rect is kept: [snapshotForCutout]
+     * already logged and recorded the failure, and a guessed rect is never
+     * drawn.
+     */
+    private fun refreshGeometry() {
+        if (rootView == null) return
+        val snapshot = snapshotForCutout() ?: run {
+            Log.w(TAG, "Geometry refresh failed; keeping the current island rect")
+            return
+        }
+        if (!snapshot.visible) return
+        val newIdle = Rect(
+            snapshot.pillLeftPx,
+            snapshot.pillTopPx,
+            snapshot.pillRightPx,
+            snapshot.pillBottomPx,
+        )
+        if (newIdle.width() <= 0 || newIdle.height() <= 0) {
+            Log.w(TAG, "Geometry refresh gave an empty pill rect; keeping the current rect")
+            return
+        }
+        IsleStateHolder.lastSnapshot = snapshot
+        idleRect = Rect(newIdle)
+        // Cancel any in-flight morph: its end listener would re-apply the
+        // old target over the new rect.
+        windowAnimator?.cancel()
+        windowAnimator = null
+        when (stateMachine?.state()) {
+            IsleState.IDLE -> applyWindowRect(newIdle)
+            IsleState.COMPACT -> {
+                val view = compactView
+                if (view != null) {
+                    applyWindowRect(compactRect(view, newIdle))
+                } else {
+                    applyWindowRect(newIdle)
+                }
+            }
+            IsleState.EXPANDED -> {
+                val view = expandedView
+                if (view != null) {
+                    applyWindowRect(expandedRect(view))
+                } else {
+                    applyWindowRect(newIdle)
+                }
+            }
+            else -> {
+                // No state machine (idle-only fallback) or hidden: the
+                // idle rect is the safe target either way.
+                applyWindowRect(newIdle)
+            }
+        }
+    }
+
+    /**
      * Reads the stored app-window cutout and status-bar height and asks
-     * the core for the idle snapshot. Returns null only when no geometry
+     * the core for the idle snapshot, with the stored manual pill geometry
+     * ([IsleSettingsStore.loadGeometry]): no stored geometry means the
+     * automatic cutout geometry. Returns null only when no geometry
      * at all could be read (the caller then shows nothing rather than
      * guessing).
      *
@@ -885,7 +973,7 @@ class IsleOverlayController(private val context: Context) {
             return null
         }
         return try {
-            isleSnapshotForCutout(
+            isleSnapshotForCutoutWithGeometry(
                 cutoutLeft = cutoutRect.left,
                 cutoutTop = cutoutRect.top,
                 cutoutRight = cutoutRect.right,
@@ -894,6 +982,7 @@ class IsleOverlayController(private val context: Context) {
                 screenWidthPx = screenWidth,
                 screenHeightPx = screenHeight,
                 density = density,
+                geometry = IsleSettingsStore.loadGeometry(context),
             )
         } catch (e: Throwable) {
             Log.w(TAG, "Native core call failed; overlay not shown", e)

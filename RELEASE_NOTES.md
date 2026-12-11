@@ -1,8 +1,8 @@
-Otto Isle v0.2.0
+Otto Isle v0.3.0
 
 ## New features
 
-- Music on the island: see the track and album art with play, pause, skip, and scrub controls, right from the cutout.
+- Settings screen: adjust the island pill's size and position by hand, with live preview and a reset back to the automatic cutout position.
 
 ## Bug fixes
 
