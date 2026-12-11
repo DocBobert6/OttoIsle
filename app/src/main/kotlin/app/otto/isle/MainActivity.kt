@@ -45,10 +45,13 @@ import app.otto.isle.core.isleCoreVersion
  * Each step shows its reason BEFORE the request, and opens the matching
  * Settings screen; no permission is requested before its reason is shown.
  *
- * There is no NotificationListenerService in this build (that is Build 4):
- * the notification-access step explains that plainly and is optional for
- * now. There are no Settings toggles beyond these permission steps, no
- * live activity, no expanded view.
+ * Notification access (step 2) now powers music (Build 2): the
+ * NotificationListenerService ([IsleMusicListenerService]) is the token
+ * Android requires for the live media-session feed. It reads no
+ * notifications in this build (that is Build 4). If the step is skipped,
+ * music stays off and the island just shows the idle pill — nothing nags.
+ * There are no Settings toggles beyond these permission steps, no
+ * expanded view beyond music.
  *
  * A diagnostics screen is shown ONLY in debug builds ([BuildConfig.DEBUG]):
  * cutout rect, status-bar height, island state, permission states, and the
@@ -92,11 +95,32 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshTick++
+        // Measure the cutout from this activity's own window and store it
+        // for the accessibility service (v0.1.1 device gate — fix 2). The
+        // service's window metrics do not give the true on-screen cutout
+        // position on the Pixel 10a, so the service reads this stored rect
+        // instead. Cheap and idempotent; a missing rect here leaves any
+        // previously stored rect untouched.
+        captureCutoutFromAppWindow()
         // If the overlay is up but the foreground service was refused
         // earlier (Android 15), retry now that the app is user-visible.
         if (IsleStateHolder.overlayVisible && !IsleForegroundService.isRunning) {
             IsleForegroundService.start(this)
         }
+    }
+
+    /**
+     * Reads the cutout rect from the app window's [WindowInsets] — the
+     * same source the diagnostics screen already uses — and stores it in
+     * [IsleCutoutStore] for the service. Does nothing when the insets or
+     * the cutout are not available yet; the stored rect is only ever
+     * overwritten by a real measurement, never cleared by a missing one.
+     */
+    private fun captureCutoutFromAppWindow() {
+        val insets = window.decorView.rootWindowInsets ?: return
+        val cutout = insets.displayCutout?.boundingRects?.firstOrNull() ?: return
+        val statusBarHeight = insets.getInsets(WindowInsets.Type.statusBars()).top
+        IsleCutoutStore.save(this, cutout, statusBarHeight)
     }
 
     fun openOverlaySettings() {
@@ -126,7 +150,23 @@ class MainActivity : ComponentActivity() {
             )
         } catch (e: ActivityNotFoundException) {
             Log.w(TAG, "Direct battery-opt-out intent unavailable; opening settings list", e)
+            openBatteryOptimizationSettings()
+        } catch (e: SecurityException) {
+            // The direct intent is refused (SecurityException) when the
+            // manifest permission is missing or the device blocks it —
+            // the v0.1.1 device gate hit exactly this as a dead tap. Fall
+            // back to the settings list either way, never a dead tap.
+            Log.w(TAG, "Direct battery-opt-out intent refused; opening settings list", e)
+            openBatteryOptimizationSettings()
+        }
+    }
+
+    /** Opens the battery-optimisation settings list. Never throws. */
+    private fun openBatteryOptimizationSettings() {
+        try {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "Battery-optimisation settings unavailable", e)
         }
     }
 
@@ -223,9 +263,13 @@ private fun OnboardingScreen(activity: MainActivity, refreshTick: Int) {
         ),
         OnboardingStep(
             title = "2. Notification access",
-            reason = "Later, the island will show a short preview when a message " +
-                "arrives. This first version does not read notifications yet, " +
-                "so you can skip this step for now.",
+            reason = "The island shows what's playing and lets you pause, " +
+                "skip, and seek from the pill. Android only shares the " +
+                "now-playing feed with a notification listener, so music " +
+                "needs this grant. Later, the island will also show a short " +
+                "preview when a message arrives. If you skip this step, " +
+                "music stays off and the island just shows the idle pill — " +
+                "nothing nags you about it.",
             state = if (NotificationManagerCompat.getEnabledListenerPackages(context).isNotEmpty()) {
                 StepState.GRANTED
             } else {
@@ -342,6 +386,14 @@ private fun DiagnosticsSection(d: Diagnostics) {
         style = MaterialTheme.typography.titleMedium,
     )
     Spacer(modifier = Modifier.height(8.dp))
+    // Music is read live here, not through Diagnostics: it changes with
+    // every track, and the onboarding screen is the place the island's
+    // "music is off" state is visible in plain language.
+    val music = IsleMusicState.current
+    val musicText = music?.let {
+        "${it.track} — ${if (it.playing) "playing" else "paused"}" +
+            if (it.hasAlbumArt) " (art)" else " (no art)"
+    } ?: "none"
     val rows = listOf(
         "Core version" to d.coreVersion,
         "Cutout" to d.cutoutRect,
@@ -353,6 +405,7 @@ private fun DiagnosticsSection(d: Diagnostics) {
         "Notification access" to d.notificationAccess.toString(),
         "Accessibility" to d.accessibilityEnabled.toString(),
         "Battery optimisation ignored" to d.batteryOptimisationIgnored.toString(),
+        "Music" to musicText,
     )
     for ((label, value) in rows) {
         Text(

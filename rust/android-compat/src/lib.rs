@@ -1,5 +1,5 @@
 //! Otto Isle android-compat — thin UniFFI facade over `app-core` for the
-//! Kotlin shell (Build 1).
+//! Kotlin shell (Builds 1–2).
 //!
 //! FROZEN INTERFACE — Builder B's Kotlin calls these exact names and
 //! signatures. Do not rename anything here without coordinating with B.
@@ -9,9 +9,22 @@
 //! Build 1 — `isle_snapshot_for_cutout` returns Idle by construction; the
 //! state machine transitions are proven by the `app-core` cargo tests, not
 //! by the snapshot.
+//!
+//! Build 2 scope: the music feed. The island state machine and the
+//! activity set are exposed as UniFFI objects (`IsleStateMachine`,
+//! `IsleIslandSet`) so the shell drives the same Rust decisions the cargo
+//! tests prove — no priority or transition logic duplicated in Kotlin.
+//! Media helpers are stateless functions over one MediaSession observation
+//! (position / duration / playing / observed-at): the shell holds the
+//! observation, Rust does the math.
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use app_core::{
-    pill_rect_for_cutout, spring_params, transient_duration_ms, IslandState, Kind, Rect,
+    dominant_accent_color, expanded_height_cap_px, expanded_width_px, media_position_now,
+    media_progress, media_seek_clamped, pill_rect_for_cutout, spring_params, spring_progress,
+    transient_duration_ms, IslandActivity, IslandEvent, IslandSet, IslandState, IslandStateMachine,
+    Kind, Placement, Rect,
 };
 
 /// Activity kinds (PLAN §2 — only kinds Robert kept for v1).
@@ -46,6 +59,23 @@ impl From<IsleKind> for Kind {
     }
 }
 
+impl From<Kind> for IsleKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Music => IsleKind::Music,
+            Kind::Timer => IsleKind::Timer,
+            Kind::Notification => IsleKind::Notification,
+            Kind::Call => IsleKind::Call,
+            Kind::Navigation => IsleKind::Navigation,
+            Kind::Recording => IsleKind::Recording,
+            Kind::Charging => IsleKind::Charging,
+            Kind::Earbuds => IsleKind::Earbuds,
+            Kind::ModeAlert => IsleKind::ModeAlert,
+            Kind::Unlock => IsleKind::Unlock,
+        }
+    }
+}
+
 /// Island states (PLAN §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum IsleState {
@@ -65,6 +95,150 @@ impl From<IslandState> for IsleState {
             IslandState::Expanded => IsleState::Expanded,
             IslandState::Transient => IsleState::Transient,
         }
+    }
+}
+
+/// Events the shell may feed the island state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IsleStateEvent {
+    Show,
+    Hide,
+    ActivityStarted,
+    ActivityEnded,
+    Expand,
+    Collapse,
+    TransientBegin,
+    TransientEnd,
+}
+
+impl From<IsleStateEvent> for IslandEvent {
+    fn from(event: IsleStateEvent) -> Self {
+        match event {
+            IsleStateEvent::Show => IslandEvent::Show,
+            IsleStateEvent::Hide => IslandEvent::Hide,
+            IsleStateEvent::ActivityStarted => IslandEvent::ActivityStarted,
+            IsleStateEvent::ActivityEnded => IslandEvent::ActivityEnded,
+            IsleStateEvent::Expand => IslandEvent::Expand,
+            IsleStateEvent::Collapse => IslandEvent::Collapse,
+            IsleStateEvent::TransientBegin => IslandEvent::TransientBegin,
+            IsleStateEvent::TransientEnd => IslandEvent::TransientEnd,
+        }
+    }
+}
+
+/// Where a newly added activity lands in the rendered set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IslePlacement {
+    Primary,
+    Secondary,
+    Queued,
+    NotPersistent,
+}
+
+impl From<Placement> for IslePlacement {
+    fn from(placement: Placement) -> Self {
+        match placement {
+            Placement::Primary => IslePlacement::Primary,
+            Placement::Secondary => IslePlacement::Secondary,
+            Placement::Queued => IslePlacement::Queued,
+            Placement::NotPersistent => IslePlacement::NotPersistent,
+        }
+    }
+}
+
+/// The island state machine, as a UniFFI object (Build 2). The shell owns
+/// one instance for the overlay's lifetime and feeds it the same events
+/// the `app-core` cargo tests prove: Show on overlay up, ActivityStarted
+/// when a persistent activity (music) goes live, ActivityEnded when it
+/// stops, Expand / Collapse on the expand and collapse gestures.
+/// `transition` returns false for an illegal transition and leaves the
+/// state unchanged — the shell logs that, it never crashes on it.
+#[derive(uniffi::Object)]
+pub struct IsleStateMachine {
+    inner: Mutex<IslandStateMachine>,
+}
+
+impl IsleStateMachine {
+    fn lock(&self) -> MutexGuard<'_, IslandStateMachine> {
+        // A poisoned mutex (a previous holder panicked) still yields its
+        // state: the island degrades, it never kills the service.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[uniffi::export]
+impl IsleStateMachine {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(IslandStateMachine::new()),
+        })
+    }
+
+    pub fn transition(&self, event: IsleStateEvent) -> bool {
+        self.lock().transition(IslandEvent::from(event)).is_ok()
+    }
+
+    pub fn state(&self) -> IsleState {
+        self.lock().state().into()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.lock().is_visible()
+    }
+}
+
+/// The rendered activity set, as a UniFFI object (Build 2). The shell adds
+/// the live activity on arrival and removes it when it ends; the set
+/// applies the decided priority order (Calls > Timer > Navigation > Music
+/// > Recording) so a higher-priority arrival demotes music to secondary
+/// and a removal promotes the next activity — the split UI of Build 3
+/// reads `primary_kind` / `secondary_kind` from this same object.
+/// In Build 2 only music is ever added, so the primary is music whenever
+/// a track is live and `None` when it is not.
+#[derive(uniffi::Object)]
+pub struct IsleIslandSet {
+    inner: Mutex<IslandSet>,
+}
+
+impl IsleIslandSet {
+    fn lock(&self) -> MutexGuard<'_, IslandSet> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[uniffi::export]
+impl IsleIslandSet {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(IslandSet::new()),
+        })
+    }
+
+    pub fn add(&self, kind: IsleKind, title: String, owning_package: String) -> IslePlacement {
+        let activity = IslandActivity::new(Kind::from(kind), title, owning_package);
+        self.lock().add(activity).into()
+    }
+
+    pub fn remove(&self, kind: IsleKind) {
+        self.lock().remove(Kind::from(kind));
+    }
+
+    pub fn swap(&self) {
+        self.lock().swap();
+    }
+
+    pub fn primary_kind(&self) -> Option<IsleKind> {
+        self.lock().primary().map(|a| IsleKind::from(a.kind))
+    }
+
+    pub fn secondary_kind(&self) -> Option<IsleKind> {
+        self.lock().secondary().map(|a| IsleKind::from(a.kind))
+    }
+
+    pub fn rendered_count(&self) -> u32 {
+        self.lock().rendered_count() as u32
     }
 }
 
@@ -96,8 +270,9 @@ pub fn isle_core_version() -> String {
 
 /// Idle snapshot for a cutout rect. No activity kinds exist yet in Build 1,
 /// so the snapshot is Idle by construction: state Idle, visible true, pill
-/// rect = cutout + 4dp padding (density-aware), clamped to the status-bar
-/// height and the screen.
+/// rect = 120dp wide centred on the cutout centre, height = cutout height +
+/// 4dp padding (density-aware), clamped to the status-bar height and the
+/// screen (v0.1.1 device gate — the cutout-sized circle was wrong).
 #[uniffi::export]
 pub fn isle_snapshot_for_cutout(
     cutout_left: i32,
@@ -159,6 +334,93 @@ pub fn isle_spring_params() -> SpringParams {
     }
 }
 
+/// The morph curve itself, sampled once per animation: `steps` values of
+/// 0.0..=1.0 from the Rust spring, so the shell draws the curve without
+/// per-frame FFI. The first sample is 0.0 and the last is effectively
+/// complete (>= 0.98 at the duration); the curve never exceeds 1.0 — no
+/// big bounce. `steps` below 2 is clamped to 2.
+#[uniffi::export]
+pub fn isle_spring_curve(duration_ms: u32, steps: u32) -> Vec<f32> {
+    let params = spring_params();
+    let params = app_core::SpringParams {
+        duration_ms,
+        ..params
+    };
+    let steps = steps.max(2) as usize;
+    (0..steps)
+        .map(|i| {
+            let elapsed = duration_ms as u64 * i as u64 / (steps as u64 - 1);
+            spring_progress(elapsed, &params)
+        })
+        .collect()
+}
+
+/// Expanded card width in pixels: screen width minus 24dp total (12dp each
+/// side).
+#[uniffi::export]
+pub fn isle_expanded_width_px(screen_width_px: i32, density: f32) -> i32 {
+    expanded_width_px(screen_width_px, density)
+}
+
+/// Expanded card height cap in pixels: 200dp max (a cap, not a fixed
+/// height — the card is only as tall as its content, up to this).
+#[uniffi::export]
+pub fn isle_expanded_height_cap_px(density: f32) -> i32 {
+    expanded_height_cap_px(density)
+}
+
+/// Live playback position in milliseconds from one MediaSession
+/// observation: while playing it advances from the observed position,
+/// clamped to the duration when known; while paused it is frozen.
+/// All times are milliseconds in the shell's monotonic time base
+/// (`elapsedRealtime`); `updated_at_ms` is when `position_ms` was
+/// observed.
+#[uniffi::export]
+pub fn isle_media_position_now(
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    updated_at_ms: u64,
+    now_ms: u64,
+) -> u64 {
+    media_position_now(position_ms, duration_ms, playing, updated_at_ms, now_ms)
+}
+
+/// Seek position as 0.0..=1.0 from one MediaSession observation; 0.0 when
+/// there is no duration.
+#[uniffi::export]
+pub fn isle_media_progress(
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    updated_at_ms: u64,
+    now_ms: u64,
+) -> f32 {
+    media_progress(position_ms, duration_ms, playing, updated_at_ms, now_ms)
+}
+
+/// Clamp a seek request to [0, duration]. With an unknown duration (0)
+/// the request passes through unchanged.
+#[uniffi::export]
+pub fn isle_media_seek_clamped(requested_ms: u64, duration_ms: u64) -> u64 {
+    media_seek_clamped(requested_ms, duration_ms)
+}
+
+/// Dominant accent colour from downsampled album-art pixels (Phase 0
+/// method: the core decides the colour from the art bytes). The shell
+/// decodes the art and hands over raw ARGB pixels as signed ints — the
+/// bit pattern is preserved — already downsampled (a 64x64 grid is
+/// plenty). Returns the accent as a signed ARGB int (alpha 0xFF), or 0
+/// when no pixel carries a usable colour: no art → no accent, white icons
+/// only, never a guessed colour.
+#[uniffi::export]
+pub fn isle_accent_color_from_pixels(pixels: Vec<i32>) -> i32 {
+    let as_u32: Vec<u32> = pixels.into_iter().map(|p| p as u32).collect();
+    dominant_accent_color(&as_u32)
+        .map(|c| c as i32)
+        .unwrap_or(0)
+}
+
 uniffi::setup_scaffolding!();
 
 #[cfg(test)]
@@ -175,9 +437,12 @@ mod tests {
         let s = isle_snapshot_for_cutout(510, 0, 570, 60, 84, 1080, 2400, 2.625);
         assert_eq!(s.state, IsleState::Idle);
         assert!(s.visible);
+        // Idle pill: 120dp wide (315px), centred on the cutout centre
+        // (540), height = cutout height + 4dp padding top and bottom.
+        let width = (120.0f32 * 2.625).round() as i32;
         let pad = (4.0f32 * 2.625).round() as i32;
-        assert_eq!(s.pill_left_px, 510 - pad);
-        assert_eq!(s.pill_right_px, 570 + pad);
+        assert_eq!(s.pill_right_px - s.pill_left_px, width);
+        assert_eq!((s.pill_left_px + s.pill_right_px) / 2, 540);
         assert_eq!(s.pill_top_px, 0);
         assert_eq!(s.pill_bottom_px, 60 + pad);
         assert!(s.pill_bottom_px - s.pill_top_px <= 84);
@@ -223,5 +488,168 @@ mod tests {
         assert!((250..=300).contains(&p.duration_ms));
         assert_eq!(p.duration_ms, 275);
         assert_eq!(p.damping_ratio, 1.0);
+    }
+
+    #[test]
+    fn spring_curve_samples_the_rust_spring_once_per_animation() {
+        let curve = isle_spring_curve(275, 30);
+        assert_eq!(curve.len(), 30);
+        assert_eq!(curve[0], 0.0);
+        assert!(*curve.last().unwrap() >= 0.98);
+        // Monotonic and never above 1.0: no big bounce anywhere.
+        let mut prev = 0.0f32;
+        for v in &curve {
+            assert!(*v >= prev, "curve must not go backwards");
+            assert!(*v <= 1.0, "curve must not overshoot");
+            prev = *v;
+        }
+        // A 1-step request is clamped to 2 samples (start + end).
+        let short = isle_spring_curve(275, 1);
+        assert_eq!(short.len(), 2);
+        assert_eq!(short[0], 0.0);
+        assert!(short[1] >= 0.98);
+    }
+
+    #[test]
+    fn expanded_geometry_matches_plan_width_and_height_cap() {
+        assert_eq!(isle_expanded_width_px(1080, 2.625), 1080 - 2 * 32);
+        assert_eq!(isle_expanded_width_px(1080, 1.0), 1080 - 24);
+        assert_eq!(isle_expanded_height_cap_px(2.625), 525);
+        assert_eq!(isle_expanded_height_cap_px(1.0), 200);
+    }
+
+    // -- media helpers ----------------------------------------------------
+
+    #[test]
+    fn media_position_now_advances_while_playing_and_freezes_when_paused() {
+        // Observed 5s in, playing: 5s later the live position is 10s.
+        assert_eq!(
+            isle_media_position_now(5_000, 180_000, true, 1_000, 6_000),
+            10_000
+        );
+        // Paused: frozen at the observation whatever the clock says.
+        assert_eq!(
+            isle_media_position_now(65_000, 180_000, false, 61_000, 121_000),
+            65_000
+        );
+        // Clamped at the duration; unclamped when the duration is unknown.
+        assert_eq!(
+            isle_media_position_now(9_000, 10_000, true, 0, 60_000),
+            10_000
+        );
+        assert_eq!(isle_media_position_now(5_000, 0, true, 0, 60_000), 65_000);
+    }
+
+    #[test]
+    fn media_progress_and_seek_clamp() {
+        assert_eq!(isle_media_progress(50_000, 200_000, true, 0, 0), 0.25);
+        assert_eq!(isle_media_progress(50_000, 200_000, true, 0, 50_000), 0.5);
+        assert_eq!(isle_media_progress(0, 0, true, 0, 0), 0.0);
+        assert_eq!(isle_media_progress(200_000, 200_000, true, 0, 0), 1.0);
+        assert_eq!(isle_media_seek_clamped(120_000, 200_000), 120_000);
+        assert_eq!(isle_media_seek_clamped(250_000, 200_000), 200_000);
+        assert_eq!(isle_media_seek_clamped(42_000, 0), 42_000);
+    }
+
+    #[test]
+    fn accent_color_from_pixels_red_is_red_and_grey_is_none() {
+        // 0xFFFF0000 as a signed int is -65536 — the bit pattern is
+        // preserved across the FFI, which is what Kotlin's Color(int)
+        // needs.
+        let red = 0xFFFF_0000u32 as i32;
+        assert_eq!(red, -65_536);
+        assert_eq!(isle_accent_color_from_pixels(vec![red; 10]), red);
+        // Grey carries no accent: 0 means "none", white icons only.
+        let grey = 0xFF80_8080u32 as i32;
+        assert_eq!(isle_accent_color_from_pixels(vec![grey; 10]), 0);
+        assert_eq!(isle_accent_color_from_pixels(vec![]), 0);
+    }
+
+    // -- state machine object ----------------------------------------------
+
+    #[test]
+    fn state_machine_object_drives_idle_compact_expanded() {
+        let m = IsleStateMachine::new();
+        assert_eq!(m.state(), IsleState::Hidden);
+        assert!(!m.is_visible());
+        assert!(m.transition(IsleStateEvent::Show));
+        assert_eq!(m.state(), IsleState::Idle);
+        assert!(m.is_visible());
+        // Illegal transitions are rejected (false) and change nothing.
+        assert!(!m.transition(IsleStateEvent::Expand));
+        assert_eq!(m.state(), IsleState::Idle);
+        assert!(m.transition(IsleStateEvent::ActivityStarted));
+        assert_eq!(m.state(), IsleState::Compact);
+        assert!(m.transition(IsleStateEvent::Expand));
+        assert_eq!(m.state(), IsleState::Expanded);
+        assert!(m.transition(IsleStateEvent::Collapse));
+        assert_eq!(m.state(), IsleState::Compact);
+        assert!(m.transition(IsleStateEvent::ActivityEnded));
+        assert_eq!(m.state(), IsleState::Idle);
+        assert!(m.transition(IsleStateEvent::Hide));
+        assert_eq!(m.state(), IsleState::Hidden);
+    }
+
+    // -- island set object: priority is real across the FFI ----------------
+
+    #[test]
+    fn island_set_object_music_yields_to_timer_and_returns() {
+        let set = IsleIslandSet::new();
+        assert_eq!(set.primary_kind(), None);
+        assert_eq!(set.rendered_count(), 0);
+        assert_eq!(
+            set.add(IsleKind::Music, "Song".into(), "com.example.player".into()),
+            IslePlacement::Primary
+        );
+        assert_eq!(set.primary_kind(), Some(IsleKind::Music));
+        assert_eq!(set.rendered_count(), 1);
+        // A timer arrives: it takes the main pill, music yields to
+        // secondary (the Build 3 small circle) — the priority rule is
+        // live in the running app, not just in the core's cargo tests.
+        assert_eq!(
+            set.add(
+                IsleKind::Timer,
+                "Tea".into(),
+                "com.android.deskclock".into()
+            ),
+            IslePlacement::Primary
+        );
+        assert_eq!(set.primary_kind(), Some(IsleKind::Timer));
+        assert_eq!(set.secondary_kind(), Some(IsleKind::Music));
+        assert_eq!(set.rendered_count(), 2);
+        // Re-adding music with a new track replaces the entry, it does
+        // not duplicate it into a second slot.
+        assert_eq!(
+            set.add(
+                IsleKind::Music,
+                "Next song".into(),
+                "com.example.player".into()
+            ),
+            IslePlacement::Secondary
+        );
+        assert_eq!(set.rendered_count(), 2);
+        // The timer ends: music promotes back to the main pill.
+        set.remove(IsleKind::Timer);
+        assert_eq!(set.primary_kind(), Some(IsleKind::Music));
+        assert_eq!(set.secondary_kind(), None);
+        assert_eq!(set.rendered_count(), 1);
+        // Music ends: the island is empty.
+        set.remove(IsleKind::Music);
+        assert_eq!(set.primary_kind(), None);
+        assert_eq!(set.rendered_count(), 0);
+    }
+
+    #[test]
+    fn island_set_object_non_persistent_kinds_take_no_slot() {
+        let set = IsleIslandSet::new();
+        assert_eq!(
+            set.add(
+                IsleKind::Notification,
+                "msg".into(),
+                "com.example.sms".into()
+            ),
+            IslePlacement::NotPersistent
+        );
+        assert_eq!(set.rendered_count(), 0);
     }
 }

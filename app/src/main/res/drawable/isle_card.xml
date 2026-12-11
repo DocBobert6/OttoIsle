@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Expanded island card (Build 2): solid black, modestly rounded
+     corners — a black rounded rectangle dropping from the pill, not a
+     second pill. The 20dp radius reads as a card at the 200dp height cap;
+     the idle/compact pill keeps the fully round isle_pill drawable. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="20dp" />
+    <solid android:color="#FF000000" />
+</shape>

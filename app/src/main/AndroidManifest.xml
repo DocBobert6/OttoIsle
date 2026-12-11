@@ -7,6 +7,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- The island returns after a reboot (via the accessibility service). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- The onboarding battery step asks to ignore battery optimisation.
+         Without this declaration the ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+         intent cannot work (v0.1.1 device gate). GitHub-only release, so no
+         Play Store policy concern. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:name=".IsleApplication"
@@ -45,6 +50,22 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the island overlay visible over the camera cutout." />
+        </service>
+
+        <!-- Now-playing feed (Build 2): a NotificationListenerService is
+             the token Android requires for MediaSessionManager
+             getActiveSessions — the system only shares the live media
+             sessions with an enabled notification listener. The service
+             reads no notifications in this build (that is Build 4); it
+             only follows the active media sessions. If notification access
+             is refused, this service never connects and music stays off. -->
+        <service
+            android:name=".IsleMusicListenerService"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
 
         <receiver

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Album-art placeholder (Build 2): a dark-grey rounded square shown in
+     the art slot when a track has no album art. Dark grey, not black, so
+     the slot still reads as a slot against the pure-black card; the layout
+     stays the same size either way. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="12dp" />
+    <solid android:color="#FF222222" />
+</shape>

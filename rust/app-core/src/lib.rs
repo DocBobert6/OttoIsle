@@ -18,10 +18,11 @@ use std::fmt;
 // Island state machine (PLAN §2)
 // ---------------------------------------------------------------------------
 
-/// Island states. Idle is the black pill at cutout size; Compact is the
-/// widened pill with one line; Expanded is the wide card (screen width minus
-/// 24dp, height cap 200dp); Transient is a timed expansion that shrinks
-/// itself.
+/// Island states. Idle is the black pill: 120dp wide, centred on the
+/// cutout (v0.1.1 device gate — the cutout-sized circle was wrong);
+/// Compact is the widened pill with one line; Expanded is the wide card
+/// (screen width minus 24dp, height cap 200dp); Transient is a timed
+/// expansion that shrinks itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IslandState {
     Hidden,
@@ -344,6 +345,10 @@ impl IslandSet {
     /// order; the top two render, the rest queue. A higher-priority arrival
     /// demotes the current primary to secondary and the secondary to the
     /// queue — nothing is lost.
+    ///
+    /// One activity per kind: re-adding a kind replaces its existing entry
+    /// (a new track on the same music session updates the entry instead of
+    /// duplicating it into a second slot).
     pub fn add(&mut self, activity: IslandActivity) -> Placement {
         if !activity.kind.is_persistent() {
             return Placement::NotPersistent;
@@ -351,12 +356,16 @@ impl IslandSet {
         let new_kind = activity.kind;
         let mut all: Vec<IslandActivity> = Vec::new();
         if let Some(a) = self.primary.take() {
-            all.push(a);
+            if a.kind != new_kind {
+                all.push(a);
+            }
         }
         if let Some(a) = self.secondary.take() {
-            all.push(a);
+            if a.kind != new_kind {
+                all.push(a);
+            }
         }
-        all.extend(self.queue.drain(..));
+        all.extend(self.queue.drain(..).filter(|a| a.kind != new_kind));
         all.push(activity);
         // Stable sort by priority rank; equal ranks keep arrival order.
         // Kinds are unique per set in practice (one timer, one call, ...),
@@ -409,6 +418,13 @@ impl IslandSet {
 /// Now-playing state. `accent_color` is the dominant colour pulled from the
 /// album artwork (music only). No album art → no accent colour (white icons
 /// only), never a guessed colour.
+///
+/// `position_ms` is the playback position at `updated_at_ms` — a monotonic
+/// millisecond clock in the shell's time base (`elapsedRealtime`). While
+/// playing, the live position advances from that observation; while paused
+/// it stays frozen. The shell reports a fresh observation on every
+/// MediaSession callback, so a kill-and-relaunch re-syncs from the live
+/// session and can never show a stale track or a stale position.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaState {
     pub track: String,
@@ -418,17 +434,193 @@ pub struct MediaState {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub playing: bool,
+    pub updated_at_ms: u64,
+    pub owning_package: String,
 }
 
 impl MediaState {
-    /// Seek position as 0.0..=1.0; 0.0 when there is no duration.
-    pub fn progress(&self) -> f32 {
-        if self.duration_ms == 0 {
-            0.0
-        } else {
-            (self.position_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+    pub fn new(
+        track: impl Into<String>,
+        artist: impl Into<String>,
+        owning_package: impl Into<String>,
+    ) -> Self {
+        Self {
+            track: track.into(),
+            artist: artist.into(),
+            has_album_art: false,
+            accent_color: None,
+            position_ms: 0,
+            duration_ms: 0,
+            playing: false,
+            updated_at_ms: 0,
+            owning_package: owning_package.into(),
         }
     }
+
+    /// True when there is a track to show. An empty track means no music
+    /// is live — the island returns to idle.
+    pub fn has_track(&self) -> bool {
+        !self.track.is_empty()
+    }
+
+    /// Live playback position at `now_ms`: while playing it advances from
+    /// the last observation, clamped to the duration (when known); while
+    /// paused it is frozen at the observation.
+    pub fn position_now(&self, now_ms: u64) -> u64 {
+        media_position_now(
+            self.position_ms,
+            self.duration_ms,
+            self.playing,
+            self.updated_at_ms,
+            now_ms,
+        )
+    }
+
+    /// Seek position as 0.0..=1.0; 0.0 when there is no duration.
+    pub fn progress(&self, now_ms: u64) -> f32 {
+        media_progress(
+            self.position_ms,
+            self.duration_ms,
+            self.playing,
+            self.updated_at_ms,
+            now_ms,
+        )
+    }
+
+    /// Apply a seek: the position becomes `requested_ms` clamped to
+    /// [0, duration] (unclamped when the duration is unknown), observed
+    /// at `now_ms`. Returns the position actually applied.
+    pub fn seek_to(&mut self, requested_ms: u64, now_ms: u64) -> u64 {
+        let applied = media_seek_clamped(requested_ms, self.duration_ms);
+        self.position_ms = applied;
+        self.updated_at_ms = now_ms;
+        applied
+    }
+
+    /// Apply a fresh MediaSession reading: playing flag plus the observed
+    /// position, both stamped at `now_ms`.
+    pub fn update_playback(&mut self, playing: bool, position_ms: u64, now_ms: u64) {
+        self.playing = playing;
+        self.position_ms = position_ms;
+        self.updated_at_ms = now_ms;
+    }
+
+    /// True once the track has played through (live position reached the
+    /// duration). A track with an unknown duration never reports ended —
+    /// the session callback is the authority there.
+    pub fn has_ended(&self, now_ms: u64) -> bool {
+        self.duration_ms != 0 && self.position_now(now_ms) >= self.duration_ms
+    }
+}
+
+/// Live playback position at `now_ms` from one observation: while playing
+/// it advances from the observation, clamped to the duration (when known);
+/// while paused it is frozen at the observation.
+pub fn media_position_now(
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    updated_at_ms: u64,
+    now_ms: u64,
+) -> u64 {
+    if !playing {
+        return position_ms;
+    }
+    let advanced = position_ms.saturating_add(now_ms.saturating_sub(updated_at_ms));
+    if duration_ms == 0 {
+        advanced
+    } else {
+        advanced.min(duration_ms)
+    }
+}
+
+/// Seek position as 0.0..=1.0 from one observation; 0.0 when there is no
+/// duration.
+pub fn media_progress(
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    updated_at_ms: u64,
+    now_ms: u64,
+) -> f32 {
+    if duration_ms == 0 {
+        0.0
+    } else {
+        (media_position_now(position_ms, duration_ms, playing, updated_at_ms, now_ms) as f32
+            / duration_ms as f32)
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Clamp a seek request to [0, duration]. With an unknown duration (0) the
+/// request passes through unchanged — the player is the authority there.
+pub fn media_seek_clamped(requested_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms == 0 {
+        requested_ms
+    } else {
+        requested_ms.min(duration_ms)
+    }
+}
+
+/// Dominant accent colour from downsampled album-art pixels (Phase 0
+/// method: computed in the core from the art bytes, so the colour is a
+/// Rust-owned snapshot value, not a Kotlin guess).
+///
+/// The shell decodes the art and hands over raw ARGB pixels (already
+/// downsampled — a 64x64 grid is plenty); the core only decides which
+/// colour wins. Pixels are bucketed 32-per-channel (512 buckets); the
+/// winning bucket's average colour is the accent, so the result is a real
+/// colour from the art, not a quantised grid value.
+///
+/// Ignored — they would be invisible or read as "no accent" on the pure
+/// black island: transparent pixels (alpha < 128), near-black (brightest
+/// channel < 32), near-white (darkest channel > 235), and greys
+/// (channel spread < 32). Returns `None` when no pixel carries a usable
+/// colour: no art → no accent, white icons only, never a guessed colour.
+/// Ties break toward the lowest bucket index, so the result is
+/// deterministic for the same pixels.
+pub fn dominant_accent_color(pixels: &[u32]) -> Option<u32> {
+    const BUCKET: u32 = 32;
+    const BUCKETS_PER_CHANNEL: u32 = 256 / BUCKET; // 8
+    let mut counts = [0u32; 512];
+    let mut sums = [(0u64, 0u64, 0u64); 512];
+    for &px in pixels {
+        let a = (px >> 24) & 0xFF;
+        if a < 128 {
+            continue;
+        }
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        let brightest = r.max(g).max(b);
+        let darkest = r.min(g).min(b);
+        if brightest < 32 || darkest > 235 || brightest - darkest < 32 {
+            continue;
+        }
+        let idx = (((r / BUCKET) * BUCKETS_PER_CHANNEL + (g / BUCKET)) * BUCKETS_PER_CHANNEL
+            + (b / BUCKET)) as usize;
+        counts[idx] += 1;
+        sums[idx].0 += r as u64;
+        sums[idx].1 += g as u64;
+        sums[idx].2 += b as u64;
+    }
+    let mut best: Option<usize> = None;
+    for (i, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        // Strict `>`: the first (lowest-index) bucket keeps a tie.
+        if best.is_none_or(|b| count > counts[b]) {
+            best = Some(i);
+        }
+    }
+    best.map(|i| {
+        let n = counts[i] as u64;
+        let r = (sums[i].0 / n) as u32;
+        let g = (sums[i].1 / n) as u32;
+        let b = (sums[i].2 / n) as u32;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    })
 }
 
 /// Shared elapsed / countdown machine: a timer counts down from a duration,
@@ -735,20 +927,28 @@ impl Rect {
     }
 }
 
-/// Idle pill padding around the cutout, in dp — "only a few dp of padding so
-/// it reads as one shape".
+/// Idle pill width, in dp — a real pill, wider than tall, centred on the
+/// cutout (v0.1.1 device gate: the cutout-sized circle was wrong — the
+/// idle state must read as a pill). 120dp stays well clear of Otto's edge
+/// UI (pills, battery, clock, status bubbles) on a 1080px-wide screen.
+pub const IDLE_PILL_WIDTH_DP: f32 = 120.0;
+/// Idle pill padding around the cutout's height, in dp — "only a few dp of
+/// padding so it reads as one shape". Top and bottom only now: the width
+/// is the fixed 120dp above, never the cutout width.
 pub const IDLE_PILL_PADDING_DP: f32 = 4.0;
 /// Fallback cutout width (dp) when the device reports a zero-size cutout.
 pub const FALLBACK_CUTOUT_WIDTH_DP: f32 = 100.0;
 
 /// Idle pill rect from the real cutout rect.
 ///
-/// - Pill = cutout + 4dp padding on every side — never wider than cutout +
-///   padding, never taller than the status bar.
+/// - Pill is 120dp wide, centred horizontally on the cutout centre, and
+///   cutout height + 4dp padding top and bottom — a real pill (wider than
+///   tall), never taller than the status bar, never wider than the screen.
 /// - Clamped to the screen and to the status-bar height, so the idle pill
 ///   can never cover an Otto pill, battery, clock, or status bubble.
-/// - Zero-size cutout fallback: a centred 100dp-wide pill at status-bar
-///   height, so the island still renders instead of vanishing.
+/// - Zero-size cutout fallback: a centred 100dp-wide cutout at status-bar
+///   height, so the island still renders instead of vanishing; the pill
+///   is still 120dp wide, centred on the screen.
 pub fn pill_rect_for_cutout(
     cutout: Rect,
     status_bar_height_px: i32,
@@ -775,8 +975,18 @@ pub fn pill_rect_for_cutout(
         cutout
     };
 
-    let left = (cutout.left - pad).max(0);
-    let mut right = (cutout.right + pad).min(screen_width_px);
+    // Width is fixed: 120dp, centred on the cutout centre. `left + width`
+    // (not centre + half-width) keeps the width exact when the pixel
+    // width is odd.
+    let width = (IDLE_PILL_WIDTH_DP * density).round() as i32;
+    let centre_x = (cutout.left + cutout.right) / 2;
+    let mut left = (centre_x - width / 2).max(0);
+    let mut right = (left + width).min(screen_width_px);
+    // Screen narrower than the pill: pin to the left edge rather than
+    // returning a short or negative-width rect.
+    if right - left < width {
+        left = (right - width).max(0);
+    }
     let mut top = (cutout.top - pad).max(0);
     let mut bottom = (cutout.bottom + pad).min(status_bar_height_px);
     // Never taller than the status bar, even if the cutout rect was padded
@@ -784,9 +994,6 @@ pub fn pill_rect_for_cutout(
     if bottom - top > status_bar_height_px {
         top = 0;
         bottom = status_bar_height_px;
-    }
-    if right < left {
-        right = left;
     }
     if bottom < top {
         bottom = top;
@@ -1057,6 +1264,69 @@ mod tests {
     }
 
     #[test]
+    fn split_readd_same_kind_replaces_instead_of_duplicating() {
+        // A new track on the same music session re-adds the Music entry:
+        // the entry is replaced (title updated), never duplicated into a
+        // second slot.
+        let mut set = IslandSet::new();
+        let mut first = activity(Kind::Music);
+        first.title = "Song A".into();
+        assert_eq!(set.add(first), Placement::Primary);
+        let mut second = activity(Kind::Music);
+        second.title = "Song B".into();
+        assert_eq!(set.add(second), Placement::Primary);
+        assert_eq!(set.rendered_count(), 1);
+        assert_eq!(set.primary().unwrap().title, "Song B");
+        assert_eq!(set.queue().len(), 0);
+    }
+
+    #[test]
+    fn priority_music_yields_main_pill_to_higher_priority_activities() {
+        // Build 2: music is the only live activity, so it takes the main
+        // pill — but the rule must already be real: a higher-priority
+        // arrival demotes music to the secondary slot (Build 3 renders it
+        // as the small circle), and when the higher activity ends, music
+        // promotes back. Nothing is lost or duplicated.
+        let mut set = IslandSet::new();
+        set.add(activity(Kind::Music));
+        assert_eq!(set.primary().unwrap().kind, Kind::Music);
+        assert_eq!(set.secondary(), None);
+
+        set.add(activity(Kind::Timer));
+        assert_eq!(set.primary().unwrap().kind, Kind::Timer);
+        assert_eq!(set.secondary().unwrap().kind, Kind::Music);
+
+        set.add(activity(Kind::Call));
+        assert_eq!(set.primary().unwrap().kind, Kind::Call);
+        assert_eq!(set.secondary().unwrap().kind, Kind::Timer);
+        assert_eq!(set.queue().len(), 1);
+        assert_eq!(set.queue()[0].kind, Kind::Music);
+
+        // Navigation outranks music but not timer or calls.
+        set.remove(Kind::Call);
+        set.add(activity(Kind::Navigation));
+        assert_eq!(set.primary().unwrap().kind, Kind::Timer);
+        assert_eq!(set.secondary().unwrap().kind, Kind::Navigation);
+        assert_eq!(set.queue()[0].kind, Kind::Music);
+
+        // The timer ends: navigation promotes, music takes the secondary.
+        set.remove(Kind::Timer);
+        assert_eq!(set.primary().unwrap().kind, Kind::Navigation);
+        assert_eq!(set.secondary().unwrap().kind, Kind::Music);
+        assert_eq!(set.queue().len(), 0);
+
+        // Navigation ends: music takes the main pill again.
+        set.remove(Kind::Navigation);
+        assert_eq!(set.primary().unwrap().kind, Kind::Music);
+        assert_eq!(set.secondary(), None);
+
+        // Music outranks recording, the lowest priority.
+        set.add(activity(Kind::Recording));
+        assert_eq!(set.primary().unwrap().kind, Kind::Music);
+        assert_eq!(set.secondary().unwrap().kind, Kind::Recording);
+    }
+
+    #[test]
     fn split_non_persistent_kinds_never_take_a_slot() {
         let mut set = IslandSet::new();
         assert_eq!(
@@ -1121,7 +1391,7 @@ mod tests {
     // -- geometry ---------------------------------------------------------
 
     #[test]
-    fn geometry_centred_punch_hole_pill_is_cutout_plus_4dp() {
+    fn geometry_centred_punch_hole_pill_is_120dp_wide_centred_on_cutout() {
         // Pixel 10a-ish: 1080x2400 @ 2.625 density, centred punch-hole
         // 60x60px at the top, status bar 84px.
         let cutout = Rect {
@@ -1131,14 +1401,55 @@ mod tests {
             bottom: 60,
         };
         let pill = pill_rect_for_cutout(cutout, 84, 1080, 2400, 2.625);
+        let width = (120.0f32 * 2.625).round() as i32; // 315px
         let pad = (4.0f32 * 2.625).round() as i32; // 11px
-        assert_eq!(pill.left, 510 - pad);
-        assert_eq!(pill.right, 570 + pad);
+        assert_eq!(pill.width(), width, "pill is 120dp wide");
+        assert!(
+            pill.width() > pill.height(),
+            "pill reads as a pill: wider than tall"
+        );
+        // Centred on the cutout centre (540), not just on the screen.
+        let centre = (pill.left + pill.right) / 2;
+        assert_eq!(centre, 540);
+        assert_eq!(pill.left, 540 - width / 2);
+        assert_eq!(pill.right, pill.left + width);
+        // Height is the cutout height plus 4dp padding top and bottom.
         assert_eq!(pill.top, 0);
         assert_eq!(pill.bottom, 60 + pad);
-        // Never wider than cutout + padding, never taller than status bar.
-        assert_eq!(pill.width(), cutout.width() + 2 * pad);
-        assert!(pill.height() <= 84);
+        assert!(pill.height() <= 84, "never taller than the status bar");
+    }
+
+    #[test]
+    fn geometry_pill_centre_follows_cutout_and_width_ignores_cutout_width() {
+        // An off-centre cutout (left-of-centre punch-hole): the pill
+        // centres on the CUTOUT centre, not the screen centre.
+        let cutout = Rect {
+            left: 370,
+            top: 0,
+            right: 430,
+            bottom: 60,
+        };
+        let pill = pill_rect_for_cutout(cutout, 84, 1080, 2400, 2.625);
+        let width = (120.0f32 * 2.625).round() as i32;
+        assert_eq!(pill.width(), width);
+        assert_eq!(
+            (pill.left + pill.right) / 2,
+            400,
+            "pill centred on cutout centre 400"
+        );
+        // A much wider cutout still gets the same 120dp pill — the width
+        // comes from the fixed pill size, never from the cutout width.
+        // DISCRIMINATION CHECK: this test FAILS if the width is derived
+        // from the cutout again (the v0.1.0 shape).
+        let wide = Rect {
+            left: 440,
+            top: 0,
+            right: 640,
+            bottom: 60,
+        };
+        let pill_wide = pill_rect_for_cutout(wide, 84, 1080, 2400, 2.625);
+        assert_eq!(pill_wide.width(), width);
+        assert_eq!((pill_wide.left + pill_wide.right) / 2, 540);
     }
 
     #[test]
@@ -1168,7 +1479,8 @@ mod tests {
         assert!(!pill.is_empty());
         assert!(pill.height() <= 84);
         assert!(pill.left >= 0 && pill.right <= 1080);
-        // Centred on screen.
+        // Still a 120dp-wide pill, centred on screen.
+        assert_eq!(pill.width(), (120.0f32 * 2.625).round() as i32);
         let centre = (pill.left + pill.right) / 2;
         assert!((centre - 540).abs() <= 1, "pill centred, got {centre}");
     }
@@ -1269,9 +1581,128 @@ mod tests {
             position_ms: 0,
             duration_ms: 0,
             playing: true,
+            updated_at_ms: 0,
+            owning_package: "com.example.player".into(),
         };
-        assert_eq!(m.progress(), 0.0);
+        assert_eq!(m.progress(10_000), 0.0);
         assert_eq!(m.accent_color, None, "no art -> no accent, never guessed");
+        assert!(m.has_track());
+        assert!(!m.has_ended(10_000), "unknown duration never reports ended");
+    }
+
+    // -- media position / seek math (Build 2) -----------------------------
+
+    #[test]
+    fn media_position_advances_while_playing_and_freezes_when_paused() {
+        // Observed at 5s into a 3-minute track, playing.
+        let mut m = MediaState::new("Song", "Band", "com.example.player");
+        m.duration_ms = 180_000;
+        m.update_playback(true, 5_000, 1_000);
+        assert_eq!(m.position_now(1_000), 5_000);
+        assert_eq!(m.position_now(6_000), 10_000);
+        assert_eq!(m.position_now(61_000), 65_000);
+        // Pausing freezes the position at the pause observation.
+        m.update_playback(false, 65_000, 61_000);
+        assert_eq!(m.position_now(61_000), 65_000);
+        assert_eq!(m.position_now(121_000), 65_000, "paused: frozen");
+        // Resuming advances from the resume observation.
+        m.update_playback(true, 65_000, 121_000);
+        assert_eq!(m.position_now(122_000), 66_000);
+    }
+
+    #[test]
+    fn media_position_clamps_at_duration_and_never_below_observation() {
+        let mut m = MediaState::new("Song", "Band", "com.example.player");
+        m.duration_ms = 10_000;
+        m.update_playback(true, 9_000, 0);
+        assert_eq!(m.position_now(500), 9_500);
+        assert_eq!(m.position_now(1_000), 10_000);
+        assert_eq!(m.position_now(60_000), 10_000, "clamped at duration");
+        assert!(m.has_ended(1_000));
+        assert!(!m.has_ended(999));
+        // A stale clock (now before the observation) never moves backwards.
+        assert_eq!(media_position_now(5_000, 10_000, true, 9_000, 1_000), 5_000);
+        // Unknown duration: the position advances unclamped.
+        assert_eq!(media_position_now(5_000, 0, true, 0, 60_000), 65_000);
+    }
+
+    #[test]
+    fn media_progress_tracks_position_and_seek_clamps_to_duration() {
+        let mut m = MediaState::new("Song", "Band", "com.example.player");
+        m.duration_ms = 200_000;
+        m.update_playback(true, 50_000, 0);
+        assert_eq!(m.progress(0), 0.25);
+        assert_eq!(m.progress(50_000), 0.5);
+        assert_eq!(m.progress(u64::MAX), 1.0, "progress clamps at 1.0");
+        // Seek within range applies exactly; past the end clamps.
+        assert_eq!(m.seek_to(120_000, 100_000), 120_000);
+        assert_eq!(m.position_now(100_000), 120_000);
+        assert_eq!(m.seek_to(999_999, 100_000), 200_000);
+        assert_eq!(m.position_now(100_000), 200_000);
+        assert!(m.has_ended(100_000));
+        // Unknown duration: a seek passes through unchanged.
+        assert_eq!(media_seek_clamped(42_000, 0), 42_000);
+        assert_eq!(media_seek_clamped(42_000, 200_000), 42_000);
+        assert_eq!(media_seek_clamped(250_000, 200_000), 200_000);
+    }
+
+    #[test]
+    fn media_no_track_means_no_music_live() {
+        let m = MediaState::new("", "", "com.example.player");
+        assert!(!m.has_track());
+        let m = MediaState::new("Song", "", "com.example.player");
+        assert!(m.has_track());
+    }
+
+    // -- accent colour from album art (Build 2) ---------------------------
+
+    /// ARGB helper: opaque pixels in tests.
+    fn px(r: u32, g: u32, b: u32) -> u32 {
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    }
+
+    #[test]
+    fn accent_solid_red_art_is_red() {
+        let pixels = vec![px(255, 0, 0); 100];
+        assert_eq!(dominant_accent_color(&pixels), Some(0xFFFF_0000));
+    }
+
+    #[test]
+    fn accent_majority_colour_wins_and_averages_its_bucket() {
+        // 70 blue pixels (two nearby blues in the same bucket) + 30 red.
+        let mut pixels = vec![px(0, 0, 255); 35];
+        pixels.extend(vec![px(0, 0, 224); 35]);
+        pixels.extend(vec![px(255, 0, 0); 30]);
+        // The blue bucket's average: (0, 0, (255*35 + 224*35)/70) = (0,0,239).
+        assert_eq!(dominant_accent_color(&pixels), Some(px(0, 0, 239)));
+    }
+
+    #[test]
+    fn accent_ignores_black_white_grey_and_transparent() {
+        assert_eq!(dominant_accent_color(&[]), None);
+        assert_eq!(dominant_accent_color(&vec![px(0, 0, 0); 50]), None);
+        assert_eq!(dominant_accent_color(&vec![px(255, 255, 255); 50]), None);
+        assert_eq!(dominant_accent_color(&vec![px(128, 128, 128); 50]), None);
+        // Transparent red (alpha 0) carries no colour.
+        assert_eq!(dominant_accent_color(&vec![0x0020_0000; 50]), None);
+        // Grey majority + a few red pixels: the red still wins — grey is
+        // ignored, not counted.
+        let mut pixels = vec![px(128, 128, 128); 500];
+        pixels.extend(vec![px(255, 0, 0); 3]);
+        assert_eq!(dominant_accent_color(&pixels), Some(0xFFFF_0000));
+    }
+
+    #[test]
+    fn accent_tie_is_deterministic() {
+        // Equal red and blue counts: the lowest bucket index wins, and the
+        // same pixels always give the same answer.
+        let mut pixels = vec![px(255, 0, 0); 10];
+        pixels.extend(vec![px(0, 0, 255); 10]);
+        let first = dominant_accent_color(&pixels);
+        let second = dominant_accent_color(&pixels);
+        assert_eq!(first, second);
+        // Blue's bucket index (0,0,7 -> 7) is below red's (7,0,0 -> 448).
+        assert_eq!(first, Some(0xFF00_00FF));
     }
 
     #[test]
