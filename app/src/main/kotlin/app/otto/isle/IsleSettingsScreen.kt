@@ -132,7 +132,12 @@ private fun computeEffectiveGeometry(context: Context): EffectiveGeometry {
  *   explicit geometry — all four values — to [IsleSettingsStore], and the
  *   overlay applies it live. "Reset to cutout" clears the stored geometry
  *   and returns the sliders to the automatic values. The sliders move and
- *   resize the pill only: it stays pure black, no colour, border, or glow.
+ *   resize the pill only: it stays pure black, no colour or glow. While
+ *   this screen is in the foreground the island carries a thin light
+ *   preview outline (v0.3.1) so the black pill is visible against this
+ *   screen's black background; the outline disappears the moment this
+ *   screen leaves the foreground — it is never part of the island
+ *   itself.
  * - Permissions: the four grants as read-only status rows, each with a
  *   button to the matching Settings screen while not granted. A grant
  *   revoked later shows here as Not granted — the onboarding never
@@ -153,16 +158,25 @@ fun IsleSettingsScreen(activity: MainActivity, refreshTick: Int) {
     var offsetXDp by remember { mutableFloatStateOf(initial.offsetXDp) }
     var offsetYDp by remember { mutableFloatStateOf(initial.offsetYDp) }
 
-    // Writes the sliders' current values as one FULL explicit geometry:
-    // once the user touches any slider, all four values become explicit.
-    fun persistGeometry() {
+    // Writes one FULL explicit geometry: once the user touches any
+    // slider, all four values become explicit. The four values are
+    // passed in explicitly — the changed slider's NEW value from its
+    // onValueChange, the other three from state — so the saved geometry
+    // never depends on reading a just-assigned Compose state value back
+    // (v0.3.1 live-path hardening).
+    fun persistGeometry(
+        width: Float,
+        height: Float,
+        offsetX: Float,
+        offsetY: Float,
+    ) {
         IsleSettingsStore.saveGeometry(
             context,
             IslePillGeometry(
-                widthDp = widthDp.roundToInt().toFloat(),
-                heightDp = heightDp.roundToInt().toFloat(),
-                offsetXDp = offsetXDp.roundToInt().toFloat(),
-                offsetYDp = offsetYDp.roundToInt().toFloat(),
+                widthDp = width.roundToInt().toFloat(),
+                heightDp = height.roundToInt().toFloat(),
+                offsetXDp = offsetX.roundToInt().toFloat(),
+                offsetYDp = offsetY.roundToInt().toFloat(),
             ),
         )
     }
@@ -207,8 +221,9 @@ fun IsleSettingsScreen(activity: MainActivity, refreshTick: Int) {
                 // 180 one-dp intervals between 60 and 240.
                 steps = 179,
                 onValueChange = { v ->
-                    widthDp = v.roundToInt().toFloat()
-                    persistGeometry()
+                    val newWidth = v.roundToInt().toFloat()
+                    widthDp = newWidth
+                    persistGeometry(newWidth, heightDp, offsetXDp, offsetYDp)
                 },
             )
             PillGeometrySlider(
@@ -218,8 +233,9 @@ fun IsleSettingsScreen(activity: MainActivity, refreshTick: Int) {
                 // 80 one-dp intervals between 16 and 96.
                 steps = 79,
                 onValueChange = { v ->
-                    heightDp = v.roundToInt().toFloat()
-                    persistGeometry()
+                    val newHeight = v.roundToInt().toFloat()
+                    heightDp = newHeight
+                    persistGeometry(widthDp, newHeight, offsetXDp, offsetYDp)
                 },
             )
             PillGeometrySlider(
@@ -229,8 +245,9 @@ fun IsleSettingsScreen(activity: MainActivity, refreshTick: Int) {
                 // 240 one-dp intervals between -120 and 120.
                 steps = 239,
                 onValueChange = { v ->
-                    offsetXDp = v.roundToInt().toFloat()
-                    persistGeometry()
+                    val newOffsetX = v.roundToInt().toFloat()
+                    offsetXDp = newOffsetX
+                    persistGeometry(widthDp, heightDp, newOffsetX, offsetYDp)
                 },
             )
             PillGeometrySlider(
@@ -240,8 +257,9 @@ fun IsleSettingsScreen(activity: MainActivity, refreshTick: Int) {
                 // 48 one-dp intervals between -24 and 24.
                 steps = 47,
                 onValueChange = { v ->
-                    offsetYDp = v.roundToInt().toFloat()
-                    persistGeometry()
+                    val newOffsetY = v.roundToInt().toFloat()
+                    offsetYDp = newOffsetY
+                    persistGeometry(widthDp, heightDp, offsetXDp, newOffsetY)
                 },
             )
             Spacer(modifier = Modifier.height(8.dp))

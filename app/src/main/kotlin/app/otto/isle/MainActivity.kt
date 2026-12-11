@@ -135,6 +135,23 @@ class MainActivity : ComponentActivity() {
             IsleSettingsStore.markSetupComplete(this)
             setupComplete = true
         }
+        // Settings preview outline (v0.3.1): while the Settings screen is
+        // in the foreground the island draws a thin light outline so the
+        // black pill is visible on the black Settings background while
+        // its size/position sliders are adjusted. Read AFTER the
+        // setup-completion check above, so the resume that completes
+        // setup (Settings appearing for the first time) turns the
+        // outline on, and onboarding never shows it. onPause turns it
+        // off — including the pause when a permission row opens a system
+        // Settings screen; returning here turns it back on.
+        IsleStateHolder.setSettingsPreviewActive(setupComplete)
+    }
+
+    override fun onPause() {
+        // The Settings screen is no longer in the foreground: the island
+        // goes back to exactly pure black, no outline (v0.3.1).
+        IsleStateHolder.setSettingsPreviewActive(false)
+        super.onPause()
     }
 
     /**

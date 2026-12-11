@@ -1,8 +1,9 @@
-Otto Isle v0.3.0
+Otto Isle v0.3.1
 
-## New features
+## Improvements
 
-- Settings screen: adjust the island pill's size and position by hand, with live preview and a reset back to the automatic cutout position.
+- Manual pill size and position settings are now honoured fully, including heights beyond the status bar.
+- The pill shows a visible outline while Settings is open, so it can be seen against the black background while adjusting.
 
 ## Bug fixes
 

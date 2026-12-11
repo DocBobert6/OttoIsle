@@ -54,6 +54,48 @@ object IsleStateHolder {
     @Volatile
     var lastFailure: String? = null
 
+    /**
+     * True only while the Otto Isle Settings screen is in the foreground
+     * (v0.3.1): the overlay then draws a thin light outline around the
+     * island so the pure-black pill is visible against the pure-black
+     * Settings background while the size/position sliders are adjusted.
+     * In-memory only, never persisted — process death must not leave the
+     * outline on. Set by [MainActivity] (onResume when Settings is
+     * showing, onPause otherwise); read by [IsleOverlayController] when
+     * it shows and on every state morph.
+     */
+    @Volatile
+    var settingsPreviewActive = false
+        private set
+
+    /**
+     * Listeners notified when [settingsPreviewActive] changes. Held in a
+     * copy-on-write set: registration happens on the main thread today,
+     * but the flag is volatile and listeners may be notified from
+     * whichever thread flips it, so iteration must be safe either way.
+     * Listeners are responsible for posting their own work to the main
+     * thread.
+     */
+    private val settingsPreviewListeners =
+        java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+
+    fun addSettingsPreviewListener(listener: () -> Unit) {
+        settingsPreviewListeners.add(listener)
+    }
+
+    fun removeSettingsPreviewListener(listener: () -> Unit) {
+        settingsPreviewListeners.remove(listener)
+    }
+
+    /** Flip the Settings preview outline; notifies listeners on change only. */
+    fun setSettingsPreviewActive(active: Boolean) {
+        if (settingsPreviewActive == active) return
+        settingsPreviewActive = active
+        for (listener in settingsPreviewListeners) {
+            listener()
+        }
+    }
+
     /** Record a failure as a single line: the prefix plus the exception's message. */
     fun recordFailure(prefix: String, e: Throwable) {
         val detail = (e.message ?: e.javaClass.simpleName)
@@ -135,7 +177,14 @@ object IsleCutoutStore {
  * rounded-rectangle [R.drawable.isle_pill] background: pure black
  * `#000000`, rounded pill, exactly the snapshot rect — no text, no
  * border, no glow), the compact music pill (track + play/pause), and the
- * expanded music card (64dp art, track + artist, seek bar, controls).
+ * expanded music card. The one exception to "no border" (v0.3.1): while
+ * the Otto Isle Settings screen is in the foreground
+ * ([IsleStateHolder.settingsPreviewActive]) every state swaps to a
+ * preview drawable variant with a thin light outline, so the black pill
+ * is visible against the black Settings background while its size and
+ * position are adjusted. The outline is preview-only — outside Settings
+ * the island is exactly pure black, no border, glow, or colour. The
+ * expanded card carries 64dp art, track + artist, seek bar, controls.
  * A plain View on purpose: the pill needs no composition, and a
  * ComposeView on a service context is a crash suspect (v0.1.0 device
  * gate) — the music views are plain Views for the same reason.
@@ -210,6 +259,13 @@ class IsleOverlayController(private val context: Context) {
     private var windowAnimator: ValueAnimator? = null
     /** True while the user is dragging the seek bar: the ticker must not fight them. */
     private var seeking = false
+    /**
+     * The island's current logical background shape: false = pill (idle
+     * and compact), true = card (expanded). Tracked so the Settings
+     * preview outline can swap the root background between the normal
+     * and preview drawable variants without touching content or rect.
+     */
+    private var currentBackgroundIsCard = false
 
     private val gestureDetector = GestureDetector(context, IsleGestureListener())
 
@@ -231,6 +287,19 @@ class IsleOverlayController(private val context: Context) {
                 mainHandler.post { refreshGeometry() }
             }
         }
+
+    /**
+     * Watches the Settings preview flag (v0.3.1): while the Settings
+     * screen is in the foreground the island shows a thin light outline
+     * in every state. The flag may flip on any thread, so the background
+     * swap is posted to the main thread. Registered in [show],
+     * unregistered in [hide]; [show] also syncs from the holder, so an
+     * overlay that starts while Settings is already open gets the
+     * outline from its first frame.
+     */
+    private val settingsPreviewListener: () -> Unit = {
+        mainHandler.post { applyPreviewBackground() }
+    }
 
     private val positionTicker = object : Runnable {
         override fun run() {
@@ -319,8 +388,10 @@ class IsleOverlayController(private val context: Context) {
             x = snapshot.pillLeftPx
             y = snapshot.pillTopPx
         }
+        currentBackgroundIsCard = false
         val root = FrameLayout(context).apply {
-            setBackgroundResource(R.drawable.isle_pill)
+            // Preview variant if Settings is already open (v0.3.1).
+            setBackgroundResource(backgroundRes(isCard = false))
             setOnTouchListener { _, event -> onRootTouch(event) }
         }
         try {
@@ -370,6 +441,11 @@ class IsleOverlayController(private val context: Context) {
         // a slider drag refreshes the island live, with no relaunch.
         IsleSettingsStore.sharedPreferences(context)
             .registerOnSharedPreferenceChangeListener(geometryListener)
+        // Watch the Settings preview flag (v0.3.1) and sync from the
+        // holder now, in case it flipped between the root's creation
+        // above and this registration.
+        IsleStateHolder.addSettingsPreviewListener(settingsPreviewListener)
+        applyPreviewBackground()
         // Android 15 rule: the overlay window is visible NOW, so the
         // foreground service may start. Never the reverse order.
         IsleForegroundService.start(context)
@@ -393,6 +469,8 @@ class IsleOverlayController(private val context: Context) {
         IsleMusicState.removeListener(musicListener)
         IsleSettingsStore.sharedPreferences(context)
             .unregisterOnSharedPreferenceChangeListener(geometryListener)
+        IsleStateHolder.removeSettingsPreviewListener(settingsPreviewListener)
+        currentBackgroundIsCard = false
         IsleStateHolder.overlayVisible = false
         try {
             windowManager.removeView(root)
@@ -545,7 +623,7 @@ class IsleOverlayController(private val context: Context) {
         stopPositionTicker()
         morphTo(
             target = idle,
-            backgroundRes = R.drawable.isle_pill,
+            isCard = false,
             child = null,
             animated = animated,
             watchOutsideTouch = false,
@@ -563,7 +641,7 @@ class IsleOverlayController(private val context: Context) {
         val target = compactRect(view, idle)
         morphTo(
             target = target,
-            backgroundRes = R.drawable.isle_pill,
+            isCard = false,
             child = view.root,
             animated = animated,
             watchOutsideTouch = false,
@@ -586,7 +664,7 @@ class IsleOverlayController(private val context: Context) {
         val target = expandedRect(view)
         morphTo(
             target = target,
-            backgroundRes = R.drawable.isle_card,
+            isCard = true,
             child = view.root,
             animated = animated,
             watchOutsideTouch = true,
@@ -733,7 +811,7 @@ class IsleOverlayController(private val context: Context) {
      */
     private fun morphTo(
         target: Rect,
-        backgroundRes: Int,
+        isCard: Boolean,
         child: View?,
         animated: Boolean,
         watchOutsideTouch: Boolean,
@@ -747,7 +825,8 @@ class IsleOverlayController(private val context: Context) {
             child.alpha = 0f
             root.addView(child)
         }
-        root.setBackgroundResource(backgroundRes)
+        currentBackgroundIsCard = isCard
+        root.setBackgroundResource(backgroundRes(isCard))
         applyWindowFlags(watchOutsideTouch)
         if (!animated || from == target) {
             applyWindowRect(target)
@@ -780,6 +859,31 @@ class IsleOverlayController(private val context: Context) {
         }
         windowAnimator = animator
         animator.start()
+    }
+
+    /**
+     * The root background for a logical shape: the pure-black drawable
+     * normally, or its preview-outline variant while the Settings screen
+     * is in the foreground (v0.3.1). Read from the holder at call time,
+     * so every morph and every [show] picks the variant for the flag's
+     * current value.
+     */
+    private fun backgroundRes(isCard: Boolean): Int =
+        if (IsleStateHolder.settingsPreviewActive) {
+            if (isCard) R.drawable.isle_card_preview else R.drawable.isle_pill_preview
+        } else {
+            if (isCard) R.drawable.isle_card else R.drawable.isle_pill
+        }
+
+    /**
+     * Re-apply the root background for the current shape after the
+     * Settings preview flag flips: swaps only the drawable variant —
+     * content, rect, and any in-flight morph are untouched. Main thread
+     * only (the listener posts here).
+     */
+    private fun applyPreviewBackground() {
+        val root = rootView ?: return
+        root.setBackgroundResource(backgroundRes(currentBackgroundIsCard))
     }
 
     /** The Rust spring curve, sampled once per animation. Linear fallback. */

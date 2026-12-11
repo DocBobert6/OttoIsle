@@ -267,9 +267,12 @@ pub struct SpringParams {
 /// mirror of `app_core::PillGeometry`. `width_dp` / `height_dp` replace
 /// the automatic size when `Some`; `None` means automatic (the
 /// cutout-derived value). Offsets shift the pill from its automatic
-/// position, in dp; 0 means no shift. No new enum is introduced here —
-/// records are unaffected by the UniFFI Kotlin enum-variant uppercasing
-/// that bit the Build 2 music work.
+/// position, in dp; 0 means no shift. Manual values are honoured as
+/// set (Robert, 2026-12-11): height may exceed the status bar and the
+/// vertical offset may move the pill below it — only the screen bounds
+/// clamp manual geometry; the status-bar limit is automatic-only. No
+/// new enum is introduced here — records are unaffected by the UniFFI
+/// Kotlin enum-variant uppercasing that bit the Build 2 music work.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct IslePillGeometry {
     pub width_dp: Option<f32>,
@@ -310,7 +313,9 @@ pub fn isle_core_version() -> String {
 /// so the snapshot is Idle by construction: state Idle, visible true, pill
 /// rect = 120dp wide centred on the cutout centre, height = cutout height +
 /// 4dp padding (density-aware), clamped to the status-bar height and the
-/// screen (v0.1.1 device gate — the cutout-sized circle was wrong).
+/// screen (v0.1.1 device gate — the cutout-sized circle was wrong). This
+/// status-bar clamp is the automatic geometry only; manual overrides go
+/// through `isle_snapshot_for_cutout_with_geometry`.
 #[uniffi::export]
 pub fn isle_snapshot_for_cutout(
     cutout_left: i32,
@@ -349,9 +354,11 @@ pub fn isle_snapshot_for_cutout(
 /// overrides applied (Build 3, Settings). Identical shape to
 /// `isle_snapshot_for_cutout` — state Idle, visible true — but the pill
 /// rect comes from `app_core::effective_pill_rect` with the geometry, so
-/// a default geometry returns exactly the automatic rect and overrides
-/// resize / shift it within the same hard clamps (never wider than the
-/// screen, never taller than the status bar).
+/// a default geometry returns exactly the automatic rect and manual
+/// overrides are honoured as set, clamped only to the screen (never
+/// wider than the screen width, never taller than the screen height;
+/// a manual height may exceed the status bar and a manual offset may
+/// move the pill below it — the status-bar limit is automatic-only).
 #[uniffi::export]
 pub fn isle_snapshot_for_cutout_with_geometry(
     cutout_left: i32,
@@ -841,6 +848,54 @@ mod tests {
             moved.pill_bottom_px - moved.pill_top_px,
             base.pill_bottom_px - base.pill_top_px
         );
+    }
+
+    #[test]
+    fn snapshot_manual_height_and_offset_exceed_status_bar() {
+        // Robert, 2026-12-11: manual settings honoured fully through the
+        // facade — the status-bar limit (84px here) is automatic-only.
+        // Base rect 383..698 x 0..71. DISCRIMINATION CHECK: under the
+        // old clamp both bottoms below pinned to 84.
+        // Height 58dp @ 2.625 = 152px: top shifts to 0, bottom 152.
+        let tall = isle_snapshot_for_cutout_with_geometry(
+            510,
+            0,
+            570,
+            60,
+            84,
+            1080,
+            2400,
+            2.625,
+            IslePillGeometry {
+                height_dp: Some(58.0),
+                ..default_geometry()
+            },
+        );
+        assert_eq!(tall.pill_left_px, 383);
+        assert_eq!(tall.pill_right_px, 698);
+        assert_eq!(tall.pill_top_px, 0);
+        assert_eq!(tall.pill_bottom_px, 152);
+        assert!(tall.pill_bottom_px - tall.pill_top_px > 84);
+        // Vertical offset +24dp = 63px: 63..134, below the bar band,
+        // exact 71px height preserved.
+        let moved = isle_snapshot_for_cutout_with_geometry(
+            510,
+            0,
+            570,
+            60,
+            84,
+            1080,
+            2400,
+            2.625,
+            IslePillGeometry {
+                offset_y_dp: 24.0,
+                ..default_geometry()
+            },
+        );
+        assert_eq!(moved.pill_top_px, 63);
+        assert_eq!(moved.pill_bottom_px, 134);
+        assert!(moved.pill_bottom_px > 84);
+        assert_eq!(moved.pill_bottom_px - moved.pill_top_px, 71);
     }
 
     #[test]

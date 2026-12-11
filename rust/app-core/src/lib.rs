@@ -948,11 +948,15 @@ pub const FALLBACK_CUTOUT_WIDTH_DP: f32 = 100.0;
 
 /// Idle pill rect from the real cutout rect.
 ///
-/// - Pill is 120dp wide, centred horizontally on the cutout centre, and
-///   cutout height + 4dp padding top and bottom — a real pill (wider than
-///   tall), never taller than the status bar, never wider than the screen.
-/// - Clamped to the screen and to the status-bar height, so the idle pill
-///   can never cover an Otto pill, battery, clock, or status bubble.
+/// - Automatic pill is 120dp wide, centred horizontally on the cutout
+///   centre, with cutout height + 4dp padding top and bottom — a real
+///   pill (wider than tall), never taller than the status bar, never
+///   wider than the screen.
+/// - Clamped to the screen and to the status-bar height, so the
+///   automatic idle pill can never cover an Otto pill, battery, clock, or
+///   status bubble. This status-bar limit is automatic-only: manual
+///   overrides (`effective_pill_rect`) are honoured as set and clamped
+///   only to the screen (Robert, 2026-12-11).
 /// - Zero-size cutout fallback: a centred 100dp-wide cutout at status-bar
 ///   height, so the island still renders instead of vanishing; the pill
 ///   is still 120dp wide, centred on the screen.
@@ -1020,7 +1024,11 @@ pub fn pill_rect_for_cutout(
 /// `pill_rect_for_cutout`). Offsets shift the pill from its automatic
 /// position, in dp; 0 means no shift. Everything is in dp so the same
 /// geometry survives a density change; the shell converts with the live
-/// density when it applies the rect.
+/// density when it applies the rect. Manual values are honoured as set
+/// (Robert, 2026-12-11): a manual height may exceed the status bar and a
+/// manual offset may move the pill below it — only the screen bounds
+/// clamp manual geometry. The status-bar limit applies to the automatic
+/// geometry only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PillGeometry {
     pub width_dp: Option<f32>,
@@ -1062,12 +1070,17 @@ impl PillGeometry {
 ///   density (rounded to px) or the base width; height likewise; the rect
 ///   is centred on the base rect's centre plus the offsets converted with
 ///   the density.
-/// - Hard clamps (never violated, whatever the overrides say): left >= 0,
-///   right <= screen width, top >= 0, bottom <= status-bar height (never
-///   taller than the status bar — the Otto non-interference rule), width
-///   and height at least 1px. A width override wider than the screen pins
-///   to the screen; a height override taller than the status bar pins to
-///   the status bar. Density <= 0 behaves as 1.0, the same convention as
+/// - Manual settings are honoured fully (Robert, 2026-12-11): the
+///   status-bar limit applies to the automatic geometry only, so a
+///   manual height may be taller than the status bar and a manual
+///   vertical offset may move the pill below the status-bar band.
+///   `status_bar_height_px` is used only to compute the automatic base.
+/// - Hard clamps for manual geometry (never violated, whatever the
+///   overrides say): left >= 0, right <= screen width, top >= 0,
+///   bottom <= screen height, width and height at least 1px. A width
+///   override wider than the screen pins to the screen width; a height
+///   override taller than the screen pins to the screen height.
+///   Density <= 0 behaves as 1.0, the same convention as
 ///   `pill_rect_for_cutout`. Non-finite override values are treated as
 ///   unset (width/height) or zero (offsets).
 pub fn effective_pill_rect(
@@ -1090,7 +1103,7 @@ pub fn effective_pill_rect(
     }
     let density = if density > 0.0 { density } else { 1.0 };
     let screen_width_px = screen_width_px.max(0);
-    let status_bar_height_px = status_bar_height_px.max(0);
+    let screen_height_px = screen_height_px.max(0);
 
     // Non-finite overrides are nonsense from a slider: treat them as
     // unset (size) or zero (offset) rather than letting a NaN through the
@@ -1109,8 +1122,10 @@ pub fn effective_pill_rect(
     };
 
     // Size: override (rounded to px) or the automatic base size. Never
-    // 0 or negative — pin to 1px. Wider than the screen pins to the
-    // screen; taller than the status bar pins to the status bar.
+    // 0 or negative — pin to 1px. Manual size is honoured as set and
+    // clamped only to the screen: wider than the screen pins to the
+    // screen width, taller than the screen pins to the screen height.
+    // In particular a manual height taller than the status bar stands.
     let mut width = match width_dp {
         Some(w) => (w * density).round() as i32,
         None => base.width(),
@@ -1124,34 +1139,36 @@ pub fn effective_pill_rect(
         None => base.height(),
     }
     .max(1);
-    if height > status_bar_height_px {
-        height = status_bar_height_px.max(1);
+    if height > screen_height_px {
+        height = screen_height_px.max(1);
     }
 
     // Position: centred on the base rect's centre plus the offsets.
     // `left + width` (not centre + half-width) keeps the width exact when
     // the pixel width is odd — the same convention as pill_rect_for_cutout.
-    let centre_x = (base.left + base.right) / 2;
-    let centre_y = (base.top + base.bottom) / 2;
-    let offset_x = (offset_x_dp * density).round() as i32;
-    let offset_y = (offset_y_dp * density).round() as i32;
-    let mut left = centre_x + offset_x - width / 2;
-    let mut top = centre_y + offset_y - height / 2;
-    // Shift the rect back inside, preserving its size. (A degenerate
-    // zero-width screen or zero-height status bar cannot hold both the
-    // >= 1px size rule and the bounds rule; size wins there.)
-    if left < 0 {
-        left = 0;
-    }
-    if left + width > screen_width_px {
-        left = (screen_width_px - width).max(0);
-    }
-    if top < 0 {
-        top = 0;
-    }
-    if top + height > status_bar_height_px {
-        top = (status_bar_height_px - height).max(0);
-    }
+    // i64 + saturating arithmetic: a huge finite offset saturates the
+    // float-to-int cast, and centre + offset must not overflow before
+    // the screen clamp below pulls the rect back inside.
+    let centre_x = (i64::from(base.left) + i64::from(base.right)) / 2;
+    let centre_y = (i64::from(base.top) + i64::from(base.bottom)) / 2;
+    let offset_x = (offset_x_dp * density).round() as i64;
+    let offset_y = (offset_y_dp * density).round() as i64;
+    let left = centre_x
+        .saturating_add(offset_x)
+        .saturating_sub(i64::from(width) / 2);
+    let top = centre_y
+        .saturating_add(offset_y)
+        .saturating_sub(i64::from(height) / 2);
+    // Shift the rect back inside the screen, preserving its exact size:
+    // left in [0, screen width - width], top in
+    // [0, screen height - height] — NOT the status-bar band, so a manual
+    // offset can move the pill below the bar. (A degenerate zero-size
+    // screen cannot hold both the >= 1px size rule and the bounds rule;
+    // size wins there, pinned at the origin.)
+    let max_left = (i64::from(screen_width_px) - i64::from(width)).max(0);
+    let max_top = (i64::from(screen_height_px) - i64::from(height)).max(0);
+    let left = left.clamp(0, max_left) as i32;
+    let top = top.clamp(0, max_top) as i32;
     Rect {
         left,
         top,
@@ -1930,7 +1947,104 @@ mod tests {
     }
 
     #[test]
-    fn pill_geometry_clamps_oversize_overrides() {
+    fn pill_geometry_height_override_taller_than_status_bar_is_honoured() {
+        // Robert, 2026-12-11: "Honour my manual settings fully." The
+        // status-bar limit is automatic-only. Base: 383..698 x 0..71,
+        // status bar 84px. DISCRIMINATION CHECK: this test FAILS under
+        // the old clamp, where both heights below pinned to 84px.
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        assert_eq!(
+            base,
+            Rect {
+                left: 383,
+                top: 0,
+                right: 698,
+                bottom: 71
+            }
+        );
+        // 58dp @ 2.625 = 152.25 -> 152px, centred on base centre_y 35
+        // would put the top at -41, so it shifts down to the screen top
+        // keeping its exact height: 0..152, well past the 84px bar.
+        let g = PillGeometry {
+            height_dp: Some(58.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(
+            pill,
+            Rect {
+                left: 383,
+                top: 0,
+                right: 698,
+                bottom: 152
+            }
+        );
+        assert_eq!(pill.height(), 152);
+        assert!(pill.height() > bar, "manual height exceeds the status bar");
+        assert_eq!(pill.width(), base.width());
+        // The slider maximum, 96dp @ 2.625 = 252px exactly.
+        let g = PillGeometry {
+            height_dp: Some(96.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.height(), 252);
+        assert_eq!(pill.top, 0);
+        assert_eq!(pill.bottom, 252);
+        // With room to centre, the exact height and centre both hold:
+        // 58dp (152px) plus +24dp y (63px) centres on 35 + 63 = 98, so
+        // top = 98 - 76 = 22, bottom = 22 + 152 = 174.
+        let g = PillGeometry {
+            height_dp: Some(58.0),
+            offset_y_dp: 24.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, 22);
+        assert_eq!(pill.bottom, 174);
+        assert_eq!(pill.height(), 152);
+    }
+
+    #[test]
+    fn pill_geometry_vertical_offset_moves_pill_below_status_bar() {
+        // A manual vertical offset is honoured even when it takes the
+        // pill out of the status-bar band. DISCRIMINATION CHECK: under
+        // the old clamp the bottom pinned to 84.
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        let base = pill_rect_for_cutout(cutout, bar, w, h, d);
+        // The slider maximum, +24dp @ 2.625 = 63px: the whole 71px pill
+        // shifts down 63px, bottom 134 — below the 84px status bar.
+        let g = PillGeometry {
+            offset_y_dp: 24.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(
+            pill,
+            Rect {
+                left: 383,
+                top: 63,
+                right: 698,
+                bottom: 134
+            }
+        );
+        assert!(pill.bottom > bar, "pill sits below the status-bar band");
+        assert_eq!(pill.height(), base.height(), "exact height preserved");
+        assert_eq!(pill.width(), base.width());
+        // A smaller offset that only just crosses the band: +10dp = 26px
+        // (10 * 2.625 = 26.25), bottom 71 + 26 = 97 > 84.
+        let g = PillGeometry {
+            offset_y_dp: 10.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, 26);
+        assert_eq!(pill.bottom, 97);
+    }
+
+    #[test]
+    fn pill_geometry_clamps_oversize_overrides_to_screen() {
         let (cutout, bar, w, h, d) = pixel_10a_args();
         let base = pill_rect_for_cutout(cutout, bar, w, h, d);
         // Width override wider than the screen pins to the screen.
@@ -1943,15 +2057,27 @@ mod tests {
         assert_eq!(pill.right, 1080);
         assert_eq!(pill.width(), 1080);
         assert_eq!(pill.height(), base.height());
-        // Height override taller than the status bar pins to the bar.
+        // A height override taller than the status bar but shorter than
+        // the screen is honoured, not pinned: 40dp @ 2.625 = 105px.
         let g = PillGeometry {
             height_dp: Some(40.0),
             ..PillGeometry::default()
         };
         let pill = effective_pill_rect(cutout, bar, w, h, d, g);
         assert_eq!(pill.top, 0);
-        assert_eq!(pill.bottom, 84);
-        assert_eq!(pill.height(), 84);
+        assert_eq!(pill.bottom, 105);
+        assert_eq!(pill.height(), 105);
+        assert_eq!(pill.width(), base.width());
+        // Height override taller than the SCREEN pins to the screen
+        // height: 2000dp @ 2.625 = 5250px > 2400px.
+        let g = PillGeometry {
+            height_dp: Some(2000.0),
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.top, 0);
+        assert_eq!(pill.bottom, 2400);
+        assert_eq!(pill.height(), 2400);
         assert_eq!(pill.width(), base.width());
         // A zero or negative size override never yields a 0/negative
         // rect: it pins to 1px.
@@ -1969,12 +2095,12 @@ mod tests {
             };
             let pill = effective_pill_rect(cutout, bar, w, h, d, g);
             assert_eq!(pill.height(), 1, "height override {bad}dp must pin to 1px");
-            assert!(pill.top >= 0 && pill.bottom <= 84);
+            assert!(pill.top >= 0 && pill.bottom <= 2400);
         }
     }
 
     #[test]
-    fn pill_geometry_clamps_large_offsets_inside_screen_and_bar() {
+    fn pill_geometry_clamps_large_offsets_inside_screen() {
         let (cutout, bar, w, h, d) = pixel_10a_args();
         let base = pill_rect_for_cutout(cutout, bar, w, h, d);
         // +400dp x would push the pill far past the right edge: it stops
@@ -1995,14 +2121,28 @@ mod tests {
         let pill = effective_pill_rect(cutout, bar, w, h, d, g);
         assert_eq!(pill.left, 0);
         assert_eq!(pill.right, base.width());
-        // +400dp y stops flush against the bottom of the status bar.
+        // +400dp y is honoured as set — it does NOT stop at the bottom
+        // of the status bar. 400dp @ 2.625 = 1050px, so the 71px pill
+        // lands at top 1050, bottom 1121, far below the 84px bar.
         let g = PillGeometry {
             offset_y_dp: 400.0,
             ..PillGeometry::default()
         };
         let pill = effective_pill_rect(cutout, bar, w, h, d, g);
-        assert_eq!(pill.bottom, 84);
-        assert_eq!(pill.top, 84 - base.height());
+        assert_eq!(pill.top, 1050);
+        assert_eq!(pill.bottom, 1121);
+        assert_eq!(pill.height(), base.height());
+        // A +y offset large enough to leave the screen stops flush
+        // against the bottom of the SCREEN, keeping its exact height:
+        // bottom = 2400, top = 2400 - 71 = 2329.
+        let g = PillGeometry {
+            offset_y_dp: 2000.0,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.bottom, 2400);
+        assert_eq!(pill.top, 2400 - base.height());
+        assert_eq!(pill.top, 2329);
         assert_eq!(pill.height(), base.height());
         // -400dp y stops flush against the top edge.
         let g = PillGeometry {
@@ -2012,6 +2152,83 @@ mod tests {
         let pill = effective_pill_rect(cutout, bar, w, h, d, g);
         assert_eq!(pill.top, 0);
         assert_eq!(pill.bottom, base.height());
+    }
+
+    #[test]
+    fn pill_geometry_degenerate_screen_and_huge_values_do_not_panic() {
+        let (cutout, bar, w, h, d) = pixel_10a_args();
+        // Degenerate screens (zero or negative): the >= 1px size rule
+        // wins over the bounds rule, pinned at the origin — no panic,
+        // no negative-size rect.
+        let g = PillGeometry {
+            width_dp: Some(240.0),
+            height_dp: Some(96.0),
+            offset_x_dp: 120.0,
+            offset_y_dp: 24.0,
+        };
+        for (sw, sh) in [(0, 0), (-100, -50), (0, 2400), (1080, 0)] {
+            let pill = effective_pill_rect(cutout, bar, sw, sh, d, g);
+            if sw <= 0 {
+                assert_eq!(pill.left, 0, "screen {sw}x{sh}");
+            }
+            if sh <= 0 {
+                assert_eq!(pill.top, 0, "screen {sw}x{sh}");
+            }
+            assert!(pill.width() >= 1, "screen {sw}x{sh}: {pill:?}");
+            assert!(pill.height() >= 1, "screen {sw}x{sh}: {pill:?}");
+            if sw > 0 {
+                assert!(pill.right <= sw, "screen {sw}x{sh}: {pill:?}");
+            }
+            if sh > 0 {
+                assert!(pill.bottom <= sh, "screen {sw}x{sh}: {pill:?}");
+            }
+        }
+        assert_eq!(
+            effective_pill_rect(cutout, bar, 0, 0, d, g),
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1
+            }
+        );
+        // Huge finite values saturate the float-to-int casts; the
+        // screen clamp must still land exactly, without overflow.
+        let g = PillGeometry {
+            width_dp: Some(1.0e30),
+            height_dp: Some(1.0e30),
+            offset_x_dp: 1.0e30,
+            offset_y_dp: 1.0e30,
+        };
+        assert_eq!(
+            effective_pill_rect(cutout, bar, w, h, d, g),
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400
+            }
+        );
+        let g = PillGeometry {
+            offset_x_dp: -1.0e30,
+            offset_y_dp: -1.0e30,
+            ..PillGeometry::default()
+        };
+        let pill = effective_pill_rect(cutout, bar, w, h, d, g);
+        assert_eq!(pill.left, 0);
+        assert_eq!(pill.top, 0);
+        // Non-finite overrides are unset/zero, exactly as before: the
+        // rect is the automatic base.
+        let g = PillGeometry {
+            width_dp: Some(f32::NAN),
+            height_dp: Some(f32::INFINITY),
+            offset_x_dp: f32::INFINITY,
+            offset_y_dp: f32::NEG_INFINITY,
+        };
+        assert_eq!(
+            effective_pill_rect(cutout, bar, w, h, d, g),
+            pill_rect_for_cutout(cutout, bar, w, h, d)
+        );
     }
 
     #[test]

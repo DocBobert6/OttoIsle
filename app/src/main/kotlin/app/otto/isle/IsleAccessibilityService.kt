@@ -31,6 +31,12 @@ class IsleAccessibilityService : AccessibilityService() {
         // controller did not already record) is logged and recorded, and
         // the service stays alive with no island rather than dying.
         try {
+            // A reconnect can deliver onServiceConnected again without an
+            // intervening onDestroy: hide any previous controller first,
+            // or its window and its geometry/preview listeners would leak
+            // alongside the new controller's (v0.3.1 hardening). hide()
+            // is a no-op when the old overlay never showed.
+            overlay?.hide()
             overlay = IsleOverlayController(this)
             overlay?.show()
         } catch (e: Throwable) {
